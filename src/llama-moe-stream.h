@@ -23,8 +23,9 @@
 // selected, so streaming affects latency, not outputs.
 //
 // Missing experts are loaded by a pool of I/O threads while the remap op waits; eviction is by
-// decaying route hotness with an LRU tiebreak. Reads are buffered by default, or O_DIRECT with
-// --moe-stream-direct (bypasses the page cache; recommended when the model far exceeds RAM).
+// decaying route hotness with an LRU tiebreak. Reads are buffered by default, or unbuffered with
+// --moe-stream-direct (O_DIRECT on POSIX, FILE_FLAG_NO_BUFFERING on Windows; bypasses the page
+// cache; recommended when the model far exceeds RAM).
 //
 // note: multiple contexts decoding the same streamed model concurrently are not supported -
 // one context can evict slots referenced by the other's in-flight graph.
@@ -117,7 +118,25 @@ struct llama_moe_stream {
     // memory the cache buffers use, per buffer type; with no_alloc this is the projected size
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
-    bool use_direct_io = false; // O_DIRECT streaming reads (--moe-stream-direct), no page cache
+    // a streamed model shares one expert cache across all its contexts, so only one context may
+    // use it at a time; draft/MTP contexts built on the same model are refused too.
+    // add_context returns 0 on success, else the number of contexts already active.
+    uint32_t add_context() {
+        std::lock_guard<std::mutex> lock(ctx_mtx);
+        const uint32_t n_prev = n_contexts;
+        if (n_prev == 0) {
+            n_contexts = 1;
+        }
+        return n_prev;
+    }
+
+    void remove_context() {
+        std::lock_guard<std::mutex> lock(ctx_mtx);
+        GGML_ASSERT(n_contexts > 0);
+        n_contexts--;
+    }
+
+    bool use_direct_io = false; // unbuffered streaming reads (--moe-stream-direct), no page cache
 
     llama_files files; // privately opened GGUF files, same indices as the loader's
 
@@ -132,6 +151,10 @@ struct llama_moe_stream {
     std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context_ptr>> ctxs; // one per buft
     std::vector<ggml_backend_buffer_ptr> bufs;
     bool no_alloc = false; // dummy buffers were attached, buffer sizes are only projected
+
+    // single-context claim: guards against concurrent contexts sharing this expert cache
+    std::mutex ctx_mtx;
+    uint32_t   n_contexts = 0; // active contexts, guarded by ctx_mtx
 
     // load pool (queue and all layer residency state guarded by mtx)
     mutable std::mutex      mtx;
