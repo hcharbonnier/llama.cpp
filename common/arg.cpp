@@ -897,12 +897,18 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     parse_cli_args();
 
     // reject incompatible options before any model download or allocation
-    if (params.moe_stream) {
+    if (params.moe_stream.enabled) {
         if (params.moe_cache_size > 0) {
             throw std::invalid_argument("error: --moe-stream cannot be used with --moe-cache-mib\n");
         }
         if (!params.lora_adapters.empty()) {
             throw std::invalid_argument("error: --moe-stream does not support --lora adapters\n");
+        }
+        if (params.moe_stream.ram_prefill && !params.moe_stream.ram_hot) {
+            throw std::invalid_argument("error: --moe-stream-ram-prefill requires --moe-stream-ram-policy hot or hot-seeded\n");
+        }
+        if (params.moe_stream.ram_hot && params.moe_stream.ram == 0 && !params.moe_stream.ram_auto) {
+            throw std::invalid_argument("error: --moe-stream-ram-policy hot requires --moe-stream-ram N|auto\n");
         }
     }
 
@@ -2783,14 +2789,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-stream"},
         "stream Mixture of Experts (MoE) routed expert weights from disk on demand",
         [](common_params & params) {
-            params.moe_stream = true;
+            params.moe_stream.enabled = true;
         }
     ).set_env("LLAMA_ARG_MOE_STREAM"));
     add_opt(common_arg(
         {"--moe-stream-cache"}, "<NG|Ns>",
         "expert cache for --moe-stream: memory budget in GiB (e.g. 40) or exact slots per layer with an 's' suffix (e.g. 64s); implies --moe-stream (default: auto)",
         [](common_params & params, const std::string & value) {
-            params.moe_stream = true;
+            params.moe_stream.enabled = true;
             if (value.empty() || value[0] == '-') {
                 throw std::invalid_argument("invalid value, expected <NG|Ns> (e.g. 40 or 64s)");
             }
@@ -2812,14 +2818,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 if (n > 0xffffffffull) {
                     throw std::invalid_argument("invalid value, too many slots per layer");
                 }
-                params.moe_stream_slots  = (uint32_t) n;
-                params.moe_stream_budget = 0;
+                params.moe_stream.slots  = (uint32_t) n;
+                params.moe_stream.budget = 0;
             } else if (suffix.empty() || suffix == "g" || suffix == "gb" || suffix == "gib") {
                 if (n > 0xffffffffffffffffull/1024ull/1024ull/1024ull) {
                     throw std::invalid_argument("invalid value, budget is too large");
                 }
-                params.moe_stream_budget = n * 1024ull * 1024ull * 1024ull;
-                params.moe_stream_slots  = 0;
+                params.moe_stream.budget = n * 1024ull * 1024ull * 1024ull;
+                params.moe_stream.slots  = 0;
             } else {
                 throw std::invalid_argument("invalid value, expected <NG|Ns> (e.g. 40 or 64s)");
             }
@@ -2839,11 +2845,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-stream-io-threads"}, "N",
         "I/O threads for --moe-stream expert loads; implies --moe-stream (default: auto)",
         [](common_params & params, int value) {
-            params.moe_stream = true;
+            params.moe_stream.enabled = true;
             if (value < 1 || value > 32) {
                 throw std::invalid_argument("invalid value, I/O threads must be between 1 and 32");
             }
-            params.moe_stream_io_threads = value;
+            params.moe_stream.io_threads = value;
         }
     ).set_env("LLAMA_ARG_MOE_STREAM_IO_THREADS"));
     add_opt(common_arg(
@@ -2851,39 +2857,93 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "use direct I/O for --moe-stream expert reads (bypass the page cache); implies --moe-stream. "
         "falls back to buffered reads if direct I/O is unsupported by the OS or filesystem",
         [](common_params & params) {
-            params.moe_stream = true;
-            params.moe_stream_direct = true;
+            params.moe_stream.enabled = true;
+            params.moe_stream.direct = true;
         }
     ).set_env("LLAMA_ARG_MOE_STREAM_DIRECT"));
-    // the host RAM tiers, pinning and multi-wave prefill are not part of this iteration:
-    // accept the flags so that startup fails with an explicit message instead of a no-op
+    add_opt(common_arg(
+        {"--moe-stream-ram"}, "N[K|M|G]|auto",
+        "host RAM tier for --moe-stream: memory budget holding the experts the device cache does not keep, "
+        "as a static mirror by default or as a dynamic cache with --moe-stream-ram-policy hot; 'auto' uses "
+        "half of the available physical RAM; implies --moe-stream (default: 0, disabled)",
+        [](common_params & params, const std::string & value) {
+            params.moe_stream.enabled = true;
+            if (value == "auto") {
+                params.moe_stream.ram_auto = true;
+                params.moe_stream.ram      = 0;
+                return;
+            }
+            if (value.empty() || value[0] == '-') {
+                throw std::invalid_argument("invalid value, expected N[K|M|G] or auto");
+            }
+            size_t pos = 0;
+            uint64_t n = 0;
+            try {
+                n = std::stoull(value, &pos);
+            } catch (const std::exception &) {
+                throw std::invalid_argument("invalid value, expected N[K|M|G] or auto");
+            }
+            std::string suffix = value.substr(pos);
+            for (auto & c : suffix) {
+                c = std::tolower(c);
+            }
+            uint64_t mult = 1;
+            if (suffix.empty() || suffix == "b") {
+                mult = 1;
+            } else if (suffix == "k" || suffix == "kb" || suffix == "kib") {
+                mult = 1024ull;
+            } else if (suffix == "m" || suffix == "mb" || suffix == "mib") {
+                mult = 1024ull*1024ull;
+            } else if (suffix == "g" || suffix == "gb" || suffix == "gib") {
+                mult = 1024ull*1024ull*1024ull;
+            } else {
+                throw std::invalid_argument("invalid value, expected N[K|M|G] or auto");
+            }
+            if (n > UINT64_MAX/mult) {
+                throw std::invalid_argument("invalid value, budget is too large");
+            }
+            params.moe_stream.ram_auto = false;
+            params.moe_stream.ram      = n*mult;
+        }
+    ).set_env("LLAMA_ARG_MOE_STREAM_RAM"));
+    // the hot policy and prefill admission are opt-in; pinning is not part of this iteration:
+    // accept the pin flag so that startup fails with an explicit message instead of a no-op
     {
         add_opt(common_arg(
-            {"--moe-stream-ram"}, "N|auto",
-            "not implemented: host RAM tier for --moe-stream; fails at startup",
-            [](common_params &, const std::string &) {
-                throw std::invalid_argument("error: --moe-stream-ram is not implemented in this build; supported: --moe-stream, --moe-stream-cache, --moe-stream-io-threads, --moe-stream-direct");
-            }
-        ).set_env("LLAMA_ARG_MOE_STREAM_RAM"));
-        add_opt(common_arg(
             {"--moe-stream-ram-policy"}, "static|hot|hot-seeded",
-            "not implemented: host RAM tier policy for --moe-stream; fails at startup",
-            [](common_params &, const std::string &) {
-                throw std::invalid_argument("error: --moe-stream-ram-policy is not implemented in this build; supported: --moe-stream, --moe-stream-cache, --moe-stream-io-threads, --moe-stream-direct");
+            "host RAM tier policy for --moe-stream: 'static' mirrors an even share of the experts (default), "
+            "'hot' keeps a dynamic cache filled on device misses, 'hot-seeded' starts that cache from the static "
+            "mirror content; hot policies require --moe-stream-ram",
+            [](common_params & params, const std::string & value) {
+                params.moe_stream.enabled = true;
+                if (value == "static") {
+                    params.moe_stream.ram_hot  = false;
+                    params.moe_stream.ram_seed = false;
+                } else if (value == "hot") {
+                    params.moe_stream.ram_hot  = true;
+                    params.moe_stream.ram_seed = false;
+                } else if (value == "hot-seeded") {
+                    params.moe_stream.ram_hot  = true;
+                    params.moe_stream.ram_seed = true;
+                } else {
+                    throw std::invalid_argument("invalid value, expected static, hot or hot-seeded");
+                }
             }
         ).set_env("LLAMA_ARG_MOE_STREAM_RAM_POLICY"));
         add_opt(common_arg(
             {"--moe-stream-ram-prefill"},
-            "not implemented: host RAM tier admission during prefill for --moe-stream; fails at startup",
-            [](common_params &) {
-                throw std::invalid_argument("error: --moe-stream-ram-prefill is not implemented in this build; supported: --moe-stream, --moe-stream-cache, --moe-stream-io-threads, --moe-stream-direct");
+            "admit experts into the --moe-stream hot host cache during prompt evaluation; "
+            "requires --moe-stream-ram-policy hot or hot-seeded",
+            [](common_params & params) {
+                params.moe_stream.enabled = true;
+                params.moe_stream.ram_prefill = true;
             }
         ).set_env("LLAMA_ARG_MOE_STREAM_RAM_PREFILL"));
         add_opt(common_arg(
             {"--moe-stream-pin"}, "N",
             "not implemented: permanently resident experts for --moe-stream; fails at startup",
             [](common_params &, int) {
-                throw std::invalid_argument("error: --moe-stream-pin is not implemented in this build; supported: --moe-stream, --moe-stream-cache, --moe-stream-io-threads, --moe-stream-direct");
+                throw std::invalid_argument("error: --moe-stream-pin is not implemented in this build; supported: --moe-stream, --moe-stream-cache, --moe-stream-ram, --moe-stream-ram-policy, --moe-stream-ram-prefill, --moe-stream-io-threads, --moe-stream-direct");
             }
         ).set_env("LLAMA_ARG_MOE_STREAM_PIN"));
     }
