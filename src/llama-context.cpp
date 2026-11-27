@@ -372,9 +372,9 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    // MoE expert streaming: the expert cache must hold every distinct expert of one ubatch. In the
-    // worst case that is n_tokens * n_expert_used, so cap n_ubatch to keep any routing within the
-    // cache (this iteration has no multi-wave prefill; streaming still sees full-size outputs).
+    // MoE expert streaming: the ubatch size is not capped by the cache. By default every ubatch uses
+    // the single-pass remap, which needs its distinct experts to fit the cache; --moe-stream-waves
+    // allows splitting them into waves instead (not bit-exact on CPU).
     if (model.moe_stream() != nullptr) {
         if (!cparams.causal_attn) {
             throw std::runtime_error("MoE expert streaming is not supported with non-causal attention (encoders/embeddings)");
@@ -382,17 +382,12 @@ llama_context::llama_context(
 
         const uint32_t n_slots       = model.moe_stream()->n_slots;
         const uint32_t n_expert_used = std::max<uint32_t>(model.hparams.n_expert_used_max(), 1);
-        const uint32_t n_ubatch_max  = std::max<uint32_t>(n_slots / n_expert_used, 1);
 
-        if (cparams.n_seq_max > n_ubatch_max) {
-            throw std::runtime_error(format("%s: MoE expert streaming has %u slots per layer, enough for %u token(s) per ubatch, but n_seq_max = %u; increase --moe-stream-cache",
-                    __func__, n_slots, n_ubatch_max, cparams.n_seq_max));
-        }
-
-        if (cparams.n_ubatch > n_ubatch_max) {
-            LLAMA_LOG_INFO("%s: capping n_ubatch from %u to %u for MoE expert streaming (%u slots, %u experts per token)\n",
-                    __func__, cparams.n_ubatch, n_ubatch_max, n_slots, n_expert_used);
-            cparams.n_ubatch = n_ubatch_max;
+        LLAMA_LOG_INFO("%s: MoE expert streaming: %u cache slots per layer, %u experts used per token, n_ubatch = %u, multi-wave expert GEMMs %s\n",
+                __func__, n_slots, n_expert_used, cparams.n_ubatch, model.moe_stream()->waves ? "enabled" : "disabled");
+        if (model.moe_stream()->waves) {
+            LLAMA_LOG_WARN("%s: --moe-stream-waves is not bit-exact on CPU: the output can drift from the non-streaming run; "
+                    "raise --moe-stream-cache to hold a ubatch's experts, or lower -ub, to compare outputs\n", __func__);
         }
     }
 
@@ -2284,6 +2279,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
+    // MoE expert streaming: the hot host cache only admits during prompt evaluation when the
+    // prefill flag is set; a multi-token decode call is how prompt evaluation reaches this path
+    struct moe_stream_prefill_guard {
+        llama_moe_stream * ms;
+        bool prev;
+
+        moe_stream_prefill_guard(llama_moe_stream * ms, bool active) : ms(ms), prev(false) {
+            if (ms != nullptr) {
+                prev = ms->set_prefill(active);
+            }
+        }
+        ~moe_stream_prefill_guard() {
+            if (ms != nullptr) {
+                ms->set_prefill(prev);
+            }
+        }
+    } prefill_guard(model.moe_stream(), n_tokens_all > 1);
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
     if (!embd_seq.empty()) {
@@ -2968,6 +2981,15 @@ uint32_t llama_context::graph_max_nodes() const {
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+    }
+
+    // MoE expert streaming: every wave adds the expert GEMM path plus its ids op, a cast, a scale_bias,
+    // a step, a reshape and a mul on top of the single-pass estimate. n_touch_max caps at n_expert, so
+    // budget one wave per n_slots/2 experts; with n_ubatch == 1 (decode) waves never run.
+    if (model.moe_stream() != nullptr && cparams.n_ubatch > 1) {
+        const uint64_t n_per_wave = std::max<uint32_t>(model.moe_stream()->n_slots/2, 1);
+        const uint64_t n_waves    = (std::max<uint32_t>(model.hparams.n_expert, 1) + n_per_wave - 1)/n_per_wave;
+        res += (uint32_t) std::min<uint64_t>(n_waves*16u*model.hparams.n_layer_all, 1u << 20);
     }
 
     if (cparams.training) {

@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-moe-stream.h"
+#include "llama-moe-stream-params.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -1884,15 +1885,21 @@ static bool llama_moe_stream_is_exps_name(const std::string & name) {
 // resolve the per-layer expert cache slot count; returns 0 when streaming should not be enabled
 // (not a MoE model, or the cache would hold every expert anyway)
 static uint32_t llama_moe_stream_resolve_slots(const llama_model_params & params, const llama_hparams & hparams, const llama_model_loader & ml) {
+    if (ml.no_alloc) {
+        // metadata-only load: the model is only flattened into tensors and no context uses the
+        // experts, so streaming never runs; do not reject a cache based on synthetic hparams
+        return 0;
+    }
+
     if (hparams.n_expert == 0 || hparams.n_expert_used_max() == 0) {
         LLAMA_LOG_WARN("%s: MoE expert streaming requires a MoE model -- disabled\n", __func__);
         return 0;
     }
 
-    uint32_t n_slots = params.moe_stream_slots;
+    uint32_t n_slots = params.moe_stream->slots;
 
     bool cache_from_budget = false;
-    if (n_slots == 0 && params.moe_stream_budget > 0) {
+    if (n_slots == 0 && params.moe_stream->budget > 0) {
         // derive the per-layer slot count from the total byte budget
         size_t nb_expert_sum = 0; // bytes of one expert across every streamable layer
         for (const auto & [name, w] : ml.weights_map) {
@@ -1901,14 +1908,14 @@ static uint32_t llama_moe_stream_resolve_slots(const llama_model_params & params
             }
         }
         if (nb_expert_sum > 0) {
-            const uint64_t slots_budget = params.moe_stream_budget/nb_expert_sum;
+            const uint64_t slots_budget = params.moe_stream->budget/nb_expert_sum;
             n_slots = (uint32_t) std::min<uint64_t>(
                     std::max<uint64_t>(slots_budget, hparams.n_expert_used_max()), hparams.n_expert);
             cache_from_budget = true;
         }
     }
 
-    const bool cache_from_params = params.moe_stream_slots > 0 || cache_from_budget;
+    const bool cache_from_params = params.moe_stream->slots > 0 || cache_from_budget;
 
     if (n_slots == 0) {
         n_slots = std::max<uint32_t>(2*hparams.n_expert_used_max(), 16);
@@ -1924,21 +1931,36 @@ static uint32_t llama_moe_stream_resolve_slots(const llama_model_params & params
     }
 
     if (n_slots < n_slots_min) {
-        if (cache_from_params) {
-            // an explicit --moe-stream-cache is a hard budget: fail at load instead of hitting
-            // the graph-build abort on the first batch that needs more slots
-            throw std::runtime_error(format("%s: --moe-stream-cache gives %u slots per layer, but at least %u (n_expert_used) are needed; increase --moe-stream-cache",
-                    __func__, n_slots, n_slots_min));
-        }
-        LLAMA_LOG_WARN("%s: raising MoE expert cache from %u to %u slots (n_expert_used)\n",
-                __func__, n_slots, n_slots_min);
-        n_slots = n_slots_min;
+        // a ubatch must hold every distinct expert of a decode step; fail instead of raising the
+        // cache behind the user's back, the graph-build abort would come on the first batch anyway
+        throw std::runtime_error(format("%s: MoE expert cache gives %u slots per layer, but at least %u (n_expert_used) are needed; increase --moe-stream-cache",
+                __func__, n_slots, n_slots_min));
     }
 
     if (n_slots >= hparams.n_expert) {
-        LLAMA_LOG_WARN("%s: MoE expert cache of %u slots covers all %u experts -- streaming disabled, loading normally\n",
-                __func__, n_slots, hparams.n_expert);
+        const char * why = !cache_from_params ? " (auto size, raise --moe-stream-cache to stream fewer experts)" :
+                          params.moe_stream->slots > 0 ? " (lower --moe-stream-cache)" : " (lower the --moe-stream-cache budget)";
+        LLAMA_LOG_WARN("%s: MoE expert cache of %u slots covers all %u experts -- streaming disabled, loading normally%s\n",
+                __func__, n_slots, hparams.n_expert, why);
         return 0;
+    }
+
+    // multi-pass prefill runs two waves and needs 2*n_expert_used slots per layer; with fewer slots
+    // a wave holds less than one token's routes and the CPU MUL_MAT_ID adds the partial sums of a
+    // token in another order, so the output would drift
+    if (n_slots < 2*hparams.n_expert_used_max()) {
+        throw std::runtime_error(format("%s: MoE expert cache gives %u slots per layer, but at least %u (2*n_expert_used) are needed; increase --moe-stream-cache",
+                __func__, n_slots, 2*hparams.n_expert_used_max()));
+    }
+
+    // a wave holds n_slots/2 experts, so every layer's routes must fit one wave; a layer above the
+    // model maximum would split a token's routes across waves, so check each layer explicitly
+    for (uint32_t il = 0; il < hparams.n_layer_all; il++) {
+        const uint32_t n_used = hparams.n_expert_used(il);
+        if (n_used > std::max<uint32_t>(n_slots/2, 1)) {
+            throw std::runtime_error(format("%s: layer %u routes %u experts per token, but a wave holds only %u of %u slots; increase --moe-stream-cache",
+                    __func__, il, n_used, std::max<uint32_t>(n_slots/2, 1), n_slots));
+        }
     }
 
     return n_slots;
@@ -2060,7 +2082,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
-    if (params.moe_stream) {
+    if (params.moe_stream && params.moe_stream->enabled) {
         if (ml.files.empty()) {
             // fail before allocating anything: the stream engine reads expert slabs by offset
             throw std::runtime_error(format("%s: MoE expert streaming requires a file-based model", __func__));
@@ -2076,7 +2098,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (pimpl->has_tensor_overrides) {
                 LLAMA_LOG_WARN("%s: tensor buffer overrides (-ot/--cpu-moe) do not apply to streamed expert tensors\n", __func__);
             }
-            pimpl->moe_stream = std::make_unique<llama_moe_stream>(n_layer_all, n_slots, params.moe_stream_io_threads, params.moe_stream_direct);
+            if (params.moe_stream->ram_hot && params.moe_stream->ram == 0 && !params.moe_stream->ram_auto) {
+                throw std::runtime_error(format("%s: MoE host cache policy hot requires a --moe-stream-ram budget", __func__));
+            }
+            pimpl->moe_stream = std::make_unique<llama_moe_stream>(n_layer_all, n_slots, params.moe_stream->io_threads, params.moe_stream->direct,
+                    params.moe_stream->ram, params.moe_stream->ram_auto, params.moe_stream->ram_hot,
+                    params.moe_stream->ram_seed, params.moe_stream->ram_prefill, params.moe_stream->waves);
             LLAMA_LOG_INFO("%s: MoE expert streaming enabled, %u of %u experts cached per layer, %d I/O threads\n",
                     __func__, n_slots, hparams.n_expert, pimpl->moe_stream->n_io_threads);
         }
@@ -2479,6 +2506,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 pimpl->moe_stream->open_files(paths);
                 pimpl->moe_stream->clamp_io_staging();
                 pimpl->moe_stream->alloc_bufs(false);
+                if (pimpl->moe_stream->ram_hot) {
+                    pimpl->moe_stream->setup_host_cache();
+                    pimpl->moe_stream->fill_host_cache_seed();
+                } else {
+                    pimpl->moe_stream->fill_host_mirror();
+                }
             }
         }
     }
@@ -2911,7 +2944,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                 throw std::runtime_error(format("failed to find a buffer type for streamed tensor %s", name.c_str()));
             }
 
-            return pimpl->moe_stream->create_cache_tensor(tn.bid, buft, w->tensor, w->idx, w->offs);
+            return pimpl->moe_stream->create_cache_tensor(tn.bid, buft, w->tensor, w->idx, w->offs,
+                    std::max<uint32_t>(hparams.n_expert_used(tn.bid), 1));
         }
     }
 
@@ -2997,6 +3031,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
 
 llama_moe_stream * llama_model::moe_stream() const {
     return pimpl->moe_stream.get();
+}
+
+void llama_moe_stream_print_stats(const llama_model * model) {
+    if (model && model->moe_stream()) {
+        model->moe_stream()->print_stats();
+    }
 }
 
 uint64_t llama_model::n_elements() const {
@@ -4013,9 +4053,7 @@ llama_model_params llama_model_default_params() {
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
-        /*.moe_stream_slots            =*/ 0,
-        /*.moe_stream_budget           =*/ 0,
-        /*.moe_stream_io_threads       =*/ 0,
+        /*.moe_stream                  =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
@@ -4025,8 +4063,6 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
-        /*.moe_stream                  =*/ false,
-        /*.moe_stream_direct           =*/ false,
     };
 
     return result;
@@ -4499,6 +4535,10 @@ int32_t llama_model_n_expert(const struct llama_model * model) {
 
 int32_t llama_model_n_devices(const struct llama_model * model) {
     return (int32_t)model->devices.size();
+}
+
+bool llama_model_moe_stream_enabled(const struct llama_model * model) {
+    return model->moe_stream() != nullptr;
 }
 
 ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i) {
