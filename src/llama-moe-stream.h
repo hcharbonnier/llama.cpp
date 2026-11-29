@@ -37,6 +37,21 @@
 struct llama_moe_stream;
 struct llama_moe_stream_layer;
 
+// auto host RAM budget: total physical RAM and available RAM read after the KV cache and the
+// compute buffers were allocated; 0 available disables the auto tier, 0 total means unknown total
+uint64_t llama_moe_stream_auto_budget(uint64_t total, uint64_t avail_post);
+
+// budget granted to an explicit request: min(asked, MemTotal - 10 GiB), no cap when 0 total
+uint64_t llama_moe_stream_explicit_budget(uint64_t asked, uint64_t total);
+
+// experts of one layer a per-layer budget share can hold; 0 means the layer is skipped
+uint32_t llama_moe_stream_layer_share(uint64_t budget_per_layer, uint64_t nb_layer_expert, uint32_t n_expert);
+
+// whether a host tier layer uses pinned host memory: the device must expose a host buffer, the
+// buffer type must be a host type other than CPU, and the force-pageable switch must be off
+bool llama_moe_stream_use_pinned_host_buffer(bool force_pageable, bool device_has_host_buffer,
+        bool buft_is_cpu, bool buft_is_host);
+
 enum llama_moe_stream_slot_state : uint8_t {
     LLAMA_MOE_STREAM_SLOT_EMPTY    = 0,
     LLAMA_MOE_STREAM_SLOT_LOADING  = 1, // reserved, load queued or in flight
@@ -173,11 +188,15 @@ struct llama_moe_stream {
     // fill the static host mirror with an even share of the experts of every streamed layer
     void fill_host_mirror();
 
-    // allocate the dynamic host cache (hot policy), empty at load time
+    // allocate the dynamic host cache (hot policy), empty when allocated
     void setup_host_cache();
 
-    // hot-seeded policy: fill the dynamic cache with the static mirror content at load time
+    // hot-seeded policy: fill the dynamic cache with the static mirror content when allocated
     void fill_host_cache_seed();
+
+    // auto policy: read the RAM figures and allocate/fill the static mirror or the hot cache once,
+    // at the first context, after its KV cache and compute buffers were allocated
+    void alloc_auto_host_ram();
 
     // mark multi-token decode calls (prompt evaluation) and return the previous state
     bool set_prefill(bool active) { return prefill_active.exchange(active, std::memory_order_relaxed); }
@@ -209,7 +228,8 @@ struct llama_moe_stream {
     bool use_direct_io = false; // unbuffered streaming reads (--moe-stream-direct), no page cache
 
     uint64_t ram_budget  = 0; // host RAM tier budget in bytes
-    bool     ram_auto    = false; // derive ram_budget from available physical RAM at load
+    bool     ram_auto    = false; // derive ram_budget from physical RAM at the first context
+    bool     ram_auto_done = false; // the auto budget was computed and the tier allocated once
     bool     ram_hot     = false; // --moe-stream-ram-policy hot: dynamic host cache, not a static mirror
     bool     ram_seed    = false; // hot-seeded: start from the static mirror content
     bool     ram_prefill = false; // --moe-stream-ram-prefill: admit during prompt evaluation too
@@ -264,7 +284,7 @@ struct llama_moe_stream {
 
         int64_t n_host_hit        = 0; // hot policy: loads served by the host cache
         int64_t n_host_miss       = 0; // hot policy: host lookups that read the file
-        int64_t n_host_seeds      = 0; // hot policy: slabs published at load time by hot-seeded mode
+        int64_t n_host_seeds      = 0; // hot policy: slabs published when the hot-seeded cache is allocated
         int64_t n_host_evictions  = 0; // hot policy: resident host slots reused for another expert
         int64_t n_host_insertions = 0; // hot policy: slabs published into the host cache
         int64_t t_host_insert_us  = 0; // hot policy: time spent copying slabs into the host cache

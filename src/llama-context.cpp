@@ -672,6 +672,11 @@ llama_context::llama_context(
 
         sched_reserve();
 
+        if (!model.no_alloc() && model.moe_stream() != nullptr) {
+            // the auto host tier reads MemAvailable now, once the KV cache and these buffers exist
+            model.moe_stream()->alloc_auto_host_ram();
+        }
+
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");

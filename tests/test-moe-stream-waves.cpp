@@ -1,9 +1,11 @@
 //
-// test-moe-stream-waves - the wave grouping of the MoE expert streaming multi-pass prefill
+// test-moe-stream-waves - the wave grouping of the MoE expert streaming multi-pass prefill, and
+// the pure host RAM budget rules
 //
-// No model needed: the grouping is a pure function of the router ids. It checks the invariants the
-// wave engine relies on: the waves cover every (token, route) pair exactly once, each token's
-// routes stay inside one wave, and a wave writes -1 for the pairs of the other waves.
+// No model needed: the grouping is a pure function of the router ids, and the budget rules are
+// pure arithmetic. The wave checks verify the invariants the engine relies on: the waves cover
+// every (token, route) pair exactly once, each token's routes stay inside one wave, and a wave
+// writes -1 for the pairs of the other waves.
 //
 
 #include "llama-moe-stream.h"
@@ -100,6 +102,215 @@ static void check_case(const char * name, const std::vector<int32_t> & ids, int6
     }
 }
 
+// the host RAM budget rules: pure arithmetic, no model needed. GiB is the unit of the checks.
+static void check_budget() {
+    const uint64_t GiB = 1024ull*1024*1024;
+    const int failures_before = n_failed;
+
+    // auto: min(MemTotal - 10 GiB, MemAvailable_post - 5 GiB)
+    CHECK(llama_moe_stream_auto_budget(24*GiB, 22*GiB) == 14*GiB);
+    CHECK(llama_moe_stream_auto_budget(122*GiB, 115*GiB) == 110*GiB);
+    CHECK(llama_moe_stream_auto_budget(8*GiB, 20*GiB) == 0);
+    CHECK(llama_moe_stream_auto_budget(0, 20*GiB) == 15*GiB);
+    CHECK(llama_moe_stream_auto_budget(24*GiB, 4*GiB) == 0);
+    CHECK(llama_moe_stream_auto_budget(24*GiB, 0) == 0);
+
+    // the exact bounds: 10 GiB of total and 5 GiB of available leave nothing
+    CHECK(llama_moe_stream_auto_budget(10*GiB, 100*GiB) == 0);
+    CHECK(llama_moe_stream_auto_budget(100*GiB, 5*GiB) == 0);
+    CHECK(llama_moe_stream_auto_budget(10*GiB + 1, 5*GiB + 1) == 1);
+    // no unsigned underflow below the reserves
+    CHECK(llama_moe_stream_auto_budget(1, 1) == 0);
+    CHECK(llama_moe_stream_auto_budget(0, 1) == 0);
+
+    // explicit N: kept unless MemTotal caps it, never rewritten by a ratio
+    CHECK(llama_moe_stream_explicit_budget(200*GiB, 0) == 200*GiB);
+    CHECK(llama_moe_stream_explicit_budget(200*GiB, 122*GiB) == 112*GiB);
+    CHECK(llama_moe_stream_explicit_budget(1*GiB, 122*GiB) == 1*GiB);
+    CHECK(llama_moe_stream_explicit_budget(200*GiB, 8*GiB) == 0);
+    CHECK(llama_moe_stream_explicit_budget(0, 122*GiB) == 0);
+
+    // per-layer share: budget split evenly, capped by the expert count, 0 means skip
+    // 100 MiB over 10 layers = 10 MiB per layer, one expert is 2 MiB -> 5 experts
+    CHECK(llama_moe_stream_layer_share(100*1024*1024/10, 2*1024*1024, 64) == 5);
+    CHECK(llama_moe_stream_layer_share(1*1024*1024, 2*1024*1024, 64) == 0);
+    CHECK(llama_moe_stream_layer_share(100*GiB, 1*GiB, 8) == 8);
+    CHECK(llama_moe_stream_layer_share(100*GiB, 0, 8) == 0);
+    CHECK(llama_moe_stream_layer_share(100*GiB, 1*GiB, 0) == 0);
+
+    // the buffer type decision: pinned only when the device exposes a host buffer and no force
+    CHECK(llama_moe_stream_use_pinned_host_buffer(false, true,  false, true));
+    CHECK(!llama_moe_stream_use_pinned_host_buffer(true,  true,  false, true)); // forced pageable
+    CHECK(!llama_moe_stream_use_pinned_host_buffer(false, false, false, true)); // no host buffer
+    CHECK(!llama_moe_stream_use_pinned_host_buffer(false, true,  true,  true)); // CPU buffer
+    CHECK(!llama_moe_stream_use_pinned_host_buffer(false, true,  false, false)); // not a host type
+
+    // hot partial plan: a 20 MiB share serves the 5 MiB layer, skips the 30 MiB one
+    {
+        const uint64_t share = 20*1024*1024;
+        const uint32_t n_a = llama_moe_stream_layer_share(share,  5*1024*1024, 64);
+        const uint32_t n_b = llama_moe_stream_layer_share(share, 30*1024*1024, 64);
+        CHECK(n_a == 4);
+        CHECK(n_b == 0);
+        CHECK((n_a > 0) + (n_b > 0) == 1);
+    }
+
+    printf("budget checks: %s\n", n_failed == failures_before ? "OK" : "FAILED");
+}
+
+// the hot tier plan: budget/n_layers is the per-layer share and every layer gets
+// layer_share(share, nb_expert, n_expert) slots, including the layers whose share covers all their
+// experts (a 1:1 cache, not a skip). setup_host_cache applies exactly this rule.
+static void check_hot_plan() {
+    const uint64_t MiB = 1024ull*1024;
+    const uint64_t GiB = 1024ull*MiB;
+    const int failures_before = n_failed;
+
+    auto deepseek_layers = [&]() {
+        // 5 layers of 6.592 MiB/expert, 15 of 7.295, 10 of 9.404, 8 of 9.07, 2 of 9.756
+        const double mib[]    = { 6.592, 7.295, 9.404, 9.07, 9.756 };
+        const int    counts[] = { 5, 15, 10, 8, 2 };
+        std::vector<uint64_t> layer_bytes;
+        for (int g = 0; g < 5; g++) {
+            for (int i = 0; i < counts[g]; i++) {
+                layer_bytes.push_back((uint64_t) (mib[g]*MiB));
+            }
+        }
+        return layer_bytes;
+    };
+    auto plan = [](uint64_t budget, const std::vector<uint64_t> & layer_bytes, uint32_t n_expert) {
+        const uint64_t share = budget / layer_bytes.size();
+        std::vector<uint32_t> slots;
+        for (const uint64_t nb : layer_bytes) {
+            slots.push_back(llama_moe_stream_layer_share(share, nb, n_expert));
+        }
+        return slots;
+    };
+    auto plan_bytes = [](const std::vector<uint32_t> & slots, const std::vector<uint64_t> & layer_bytes) {
+        uint64_t total = 0;
+        for (size_t i = 0; i < slots.size(); i++) {
+            total += (uint64_t) slots[i]*layer_bytes[i];
+        }
+        return total;
+    };
+    auto check_invariants = [&](uint64_t budget, const std::vector<uint64_t> & layer_bytes,
+            uint32_t n_expert, const std::vector<uint32_t> & slots) {
+        const uint64_t share = budget / layer_bytes.size();
+        CHECK(slots.size() == layer_bytes.size());
+        CHECK(plan_bytes(slots, layer_bytes) <= budget);
+        for (size_t i = 0; i < slots.size(); i++) {
+            CHECK(slots[i] <= n_expert);
+            // 0 slots only when the share cannot hold a single expert
+            CHECK((slots[i] == 0) == (share < layer_bytes[i]));
+            // a partial layer is filled up to the last expert that fits under its share
+            if (slots[i] < n_expert) {
+                CHECK((uint64_t) (slots[i] + 1)*layer_bytes[i] > share);
+            }
+        }
+    };
+
+    // 112 GiB over 40 heterogeneous layers: the share covers layers 0-19 completely (384 slots,
+    // previously skipped) and gives 304/316/293 elsewhere; the plan is about 109.24 GiB, not the
+    // 55.85 GiB left by the old full-layer skip
+    {
+        const uint64_t budget   = 112*GiB;
+        const uint32_t n_expert = 384;
+        const std::vector<uint64_t> layer_bytes = deepseek_layers();
+        std::vector<uint32_t> expect;
+        const uint32_t group_slots[] = { 384, 384, 304, 316, 293 };
+        const int      group_counts[] = { 5, 15, 10, 8, 2 };
+        for (int g = 0; g < 5; g++) {
+            expect.insert(expect.end(), group_counts[g], group_slots[g]);
+        }
+        const std::vector<uint32_t> slots = plan(budget, layer_bytes, n_expert);
+        CHECK(slots == expect);
+        check_invariants(budget, layer_bytes, n_expert, slots);
+        const uint64_t total = plan_bytes(slots, layer_bytes);
+        CHECK(total <= budget);
+        CHECK(total > (uint64_t) (109.0*GiB));
+        CHECK(total < (uint64_t) (109.6*GiB));
+        printf("hot plan 112G: %.2f GiB over %zu layers: %s\n", (double) total / (double) GiB,
+                slots.size(), n_failed == failures_before ? "OK" : "FAILED");
+    }
+
+    // lower budgets: all 40 layers keep at least one slot, the smallest expert layer sets the max
+    {
+        const std::vector<uint64_t> layer_bytes = deepseek_layers();
+        const uint32_t n_expert  = 384;
+        const uint64_t budgets[] = { 96*GiB, 64*GiB };
+        const uint32_t expect_max[] = { 372, 248 };
+        for (int b = 0; b < 2; b++) {
+            const std::vector<uint32_t> slots = plan(budgets[b], layer_bytes, n_expert);
+            uint32_t n_slots_max = 0;
+            uint32_t n_layers    = 0;
+            for (const uint32_t s : slots) {
+                n_slots_max = std::max(n_slots_max, s);
+                n_layers   += s > 0;
+            }
+            CHECK(slots.size() == 40);
+            CHECK(n_layers == 40);
+            CHECK(n_slots_max == expect_max[b]);
+            check_invariants(budgets[b], layer_bytes, n_expert, slots);
+            printf("hot plan %uG: max %u slots, %u/40 layers: %s\n", (unsigned) (budgets[b]/GiB),
+                    n_slots_max, n_layers, n_failed == failures_before ? "OK" : "FAILED");
+        }
+    }
+
+    // a budget larger than the whole expert set: every layer is a full 1:1 cache, nothing throws
+    {
+        const uint64_t budget   = 200*GiB;
+        const uint32_t n_expert = 384;
+        const std::vector<uint64_t> layer_bytes = deepseek_layers();
+        const std::vector<uint32_t> slots = plan(budget, layer_bytes, n_expert);
+        CHECK(slots == std::vector<uint32_t>(40, 384));
+        check_invariants(budget, layer_bytes, n_expert, slots);
+    }
+
+    // a share below one expert yields 0 slots for that layer (documented skip), never a partial slab
+    CHECK(plan(5*MiB, std::vector<uint64_t>{ 10*MiB }, 384) == std::vector<uint32_t>{ 0 });
+    CHECK(plan(10*MiB, std::vector<uint64_t>{ 10*MiB }, 384) == std::vector<uint32_t>{ 1 });
+
+    // full-layer boundary: a share of exactly n_expert experts keeps every expert, one byte less
+    // drops the last slot
+    {
+        const uint64_t nb = 10*MiB;
+        const uint32_t n_expert = 8;
+        CHECK(llama_moe_stream_layer_share((uint64_t) n_expert*nb, nb, n_expert) == n_expert);
+        CHECK(llama_moe_stream_layer_share((uint64_t) n_expert*nb - 1, nb, n_expert) == n_expert - 1);
+    }
+
+    // a budget exactly equal to the full expert set: every layer is full and the whole budget is
+    // used, without the old skip losing any layer
+    {
+        const uint64_t nb = 10*MiB;
+        const uint32_t n_expert = 8;
+        const std::vector<uint64_t> layer_bytes(3, nb);
+        const uint64_t budget = (uint64_t) layer_bytes.size()*n_expert*nb;
+        const std::vector<uint32_t> slots = plan(budget, layer_bytes, n_expert);
+        CHECK(slots == std::vector<uint32_t>(layer_bytes.size(), n_expert));
+        CHECK(plan_bytes(slots, layer_bytes) == budget);
+    }
+
+    // fuzz: random layer counts, expert sizes and budgets; the plan never overcommits the budget
+    {
+        std::mt19937 rng(20261129);
+        for (int it = 0; it < 500; it++) {
+            const uint32_t n_layers = 1 + rng() % 48;
+            const uint32_t n_expert = 8 + rng() % 505;
+            std::vector<uint64_t> layer_bytes(n_layers);
+            uint64_t sum_full = 0;
+            for (auto & nb : layer_bytes) {
+                nb = (1 + rng() % 12)*MiB + rng() % MiB;
+                sum_full += nb*n_expert;
+            }
+            const double ratio  = 0.2 + (rng() % 1000)/1000.0;
+            const uint64_t budget = 1 + (uint64_t) ((double) sum_full*ratio);
+            check_invariants(budget, layer_bytes, n_expert, plan(budget, layer_bytes, n_expert));
+        }
+        printf("hot plan fuzz: %s\n", n_failed == failures_before ? "OK" : "FAILED");
+    }
+}
+
 int main() {
     // deterministic routing: each token takes n_used consecutive experts, wrapping around
     {
@@ -153,6 +364,9 @@ int main() {
         }
         check_case("512 experts", ids, n_tok, n_used, n_expert, 8, true);
     }
+
+    check_budget();
+    check_hot_plan();
 
     if (n_failed != 0) {
         printf("test-moe-stream-waves: %d check(s) failed\n", n_failed);

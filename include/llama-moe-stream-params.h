@@ -15,7 +15,7 @@ struct llama_moe_stream_params {
     int32_t  io_threads;  // expert load I/O threads (<= 0 = default)
     bool     direct;      // use direct I/O for expert reads (bypass the page cache)
     uint64_t ram;         // static host mirror byte budget for the experts the cache does not hold
-    bool     ram_auto;    // derive the host mirror budget from available physical RAM
+    bool     ram_auto;    // derive the host RAM tier budget at the first context, after its KV and compute buffers
     bool     ram_hot;     // hot host tier: dynamic per-layer cache instead of a static mirror
     bool     ram_seed;    // hot host tier: seed the dynamic cache from the static mirror content
     bool     ram_prefill; // hot host tier: also admit experts during prompt evaluation

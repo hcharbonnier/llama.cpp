@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <atomic>
 
@@ -31,7 +32,8 @@ static const uint32_t MOE_STREAM_IO_THREADS_DEFAULT = 16;
 static const uint32_t MOE_STREAM_IO_THREADS_MAX     = 32;
 static const int64_t  MOE_STREAM_HOT_DECAY_TOKENS   = 64;
 static const size_t   MOE_STREAM_STAGING_MAX        = 1ull*1024*1024*1024; // cap on the total staging of the I/O workers
-static const uint64_t MOE_STREAM_RAM_FREE_PERCENT   = 50; // host mirror budget cap, in percent of available physical RAM
+static const uint64_t MOE_STREAM_RAM_TOTAL_RESERVE   = 10ull*1024*1024*1024; // keep this much of MemTotal free for the rest of the system
+static const uint64_t MOE_STREAM_RAM_AVAIL_RESERVE   =  5ull*1024*1024*1024; // keep this much of MemAvailable for what is allocated after the tier
 static const size_t   MOE_STREAM_FILL_CHUNK         = 64ull*1024*1024; // bulk read size of the load-time mirror fill
 static const int32_t  MOE_STREAM_FILL_THREADS_MAX   = 8;
 
@@ -72,6 +74,34 @@ static void moe_aligned_free(void * p) {
 #endif
 }
 
+// total physical RAM, 0 when unknown
+static uint64_t llama_moe_stream_phys_total() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) {
+        return 0;
+    }
+    return status.ullTotalPhys;
+#else
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f != nullptr) {
+        char line[256];
+        uint64_t total_kb = 0;
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (sscanf(line, "MemTotal: %" SCNu64 " kB", &total_kb) == 1) {
+                break;
+            }
+        }
+        fclose(f);
+        if (total_kb > 0) {
+            return total_kb * 1024;
+        }
+    }
+    return 0;
+#endif
+}
+
 // available physical RAM, 0 when unknown
 static uint64_t llama_moe_stream_phys_avail() {
 #ifdef _WIN32
@@ -82,7 +112,8 @@ static uint64_t llama_moe_stream_phys_avail() {
     }
     return status.ullAvailPhys;
 #else
-    // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES (MemFree)
+    // MemAvailable includes reclaimable page cache; without it the auto budget stays disabled
+    // instead of falling back to MemFree, which is not the memory the tier may use
     FILE * f = fopen("/proc/meminfo", "r");
     if (f != nullptr) {
         char line[256];
@@ -97,13 +128,53 @@ static uint64_t llama_moe_stream_phys_avail() {
             return avail_kb * 1024;
         }
     }
-    const long pages     = sysconf(_SC_AVPHYS_PAGES);
-    const long page_size = sysconf(_SC_PAGESIZE);
-    if (pages <= 0 || page_size <= 0) {
+    return 0;
+#endif
+}
+
+// host RAM tier budget of the auto policy; avail_post is read after the KV cache and the compute
+// buffers are allocated, and 0 means the figure is unknown
+uint64_t llama_moe_stream_auto_budget(uint64_t total, uint64_t avail_post) {
+    if (avail_post == 0) {
         return 0;
     }
-    return (uint64_t) pages * (uint64_t) page_size;
-#endif
+    const uint64_t from_avail = avail_post > MOE_STREAM_RAM_AVAIL_RESERVE ? avail_post - MOE_STREAM_RAM_AVAIL_RESERVE : 0;
+    if (total == 0) {
+        return from_avail;
+    }
+    const uint64_t from_total = total > MOE_STREAM_RAM_TOTAL_RESERVE ? total - MOE_STREAM_RAM_TOTAL_RESERVE : 0;
+    return std::min(from_total, from_avail);
+}
+
+// budget granted to an explicit N: the request is kept unless MemTotal - 10 GiB caps it lower;
+// 0 total means MemTotal is unknown, so there is no cap
+uint64_t llama_moe_stream_explicit_budget(uint64_t asked, uint64_t total) {
+    const uint64_t cap = total > MOE_STREAM_RAM_TOTAL_RESERVE ? total - MOE_STREAM_RAM_TOTAL_RESERVE : 0;
+    if (total == 0) {
+        return asked;
+    }
+    return std::min(asked, cap);
+}
+
+// experts of one layer that a budget share can hold; 0 means the layer gets no host slab
+uint32_t llama_moe_stream_layer_share(uint64_t budget_per_layer, uint64_t nb_layer_expert, uint32_t n_expert) {
+    if (nb_layer_expert == 0 || n_expert == 0) {
+        return 0;
+    }
+    return (uint32_t) std::min<uint64_t>(n_expert, budget_per_layer / nb_layer_expert);
+}
+
+// a host tier layer uses pinned memory only when the device exposes a host buffer and the private
+// force switch is off
+bool llama_moe_stream_use_pinned_host_buffer(bool force_pageable, bool device_has_host_buffer,
+        bool buft_is_cpu, bool buft_is_host) {
+    return !force_pageable && device_has_host_buffer && !buft_is_cpu && buft_is_host;
+}
+
+// test/measurement only: force the pageable host buffer even when the device exposes pinned memory
+static bool moe_stream_force_pageable() {
+    const char * v = std::getenv("LLAMA_MOE_STREAM_RAM_FORCE_PAGEABLE");
+    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
 static size_t moe_stream_staging_size(size_t max_nb_expert) {
@@ -406,6 +477,16 @@ void llama_moe_stream::clamp_io_staging() {
             MOE_STREAM_STAGING_MAX / 1024.0 / 1024.0);
 }
 
+// budget that mirrors one expert on every candidate layer: the sum of one expert per layer, no cap
+static uint64_t llama_moe_stream_mirror_one_expert_budget(const uint64_t * nb_one_expert, size_t n) {
+    uint64_t want = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t need = nb_one_expert[i];
+        want = want > UINT64_MAX - need ? UINT64_MAX : want + need;
+    }
+    return want;
+}
+
 // mirror an even share of the experts of every streamed layer in host memory, so their device
 // misses are a PCIe copy instead of a file read. The budget is split by layer, not consumed as a
 // prefix. Pinned host memory is used when the device exposes it, pageable host memory otherwise.
@@ -414,27 +495,45 @@ void llama_moe_stream::fill_host_mirror() {
         return;
     }
 
-    const uint64_t ram_free = llama_moe_stream_phys_avail();
-    const uint64_t ram_cap  = ram_free > 0 ? ram_free * MOE_STREAM_RAM_FREE_PERCENT / 100 : 0;
+    const uint64_t ram_budget_asked = ram_budget; // as requested, before any clamp
+
+    const uint64_t ram_total = llama_moe_stream_phys_total();
+    const uint64_t ram_free  = llama_moe_stream_phys_avail();
+    // safety cap on MemTotal, never a budget by itself; 0 when MemTotal is unknown
+    const uint64_t ram_cap   = ram_total > MOE_STREAM_RAM_TOTAL_RESERVE ? ram_total - MOE_STREAM_RAM_TOTAL_RESERVE : 0;
 
     if (ram_auto) {
-        if (ram_cap == 0) {
-            LLAMA_LOG_WARN("%s: cannot read available physical RAM, host mirror disabled\n", __func__);
+        ram_budget = llama_moe_stream_auto_budget(ram_total, ram_free);
+        if (ram_budget == 0) {
+            LLAMA_LOG_WARN("%s: cannot size the auto host mirror budget (MemTotal %.2f GiB, MemAvailable %.2f GiB), host mirror disabled\n",
+                    __func__, ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0);
             return;
         }
-        ram_budget = ram_cap;
-        LLAMA_LOG_INFO("%s: host mirror budget = %.2f GiB (%" PRIu64 "%% of available physical RAM)\n",
-                __func__, ram_budget / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_FREE_PERCENT);
-    } else if (ram_cap > 0 && ram_budget > ram_cap) {
-        // never allocate more than the same cap as auto, so a bad size cannot exhaust the host
-        LLAMA_LOG_WARN("%s: host mirror budget %.2f GiB exceeds %" PRIu64 "%% of available physical RAM (%.2f GiB), clamping\n",
-                __func__, ram_budget / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_FREE_PERCENT,
+        LLAMA_LOG_INFO("%s: host mirror budget = %.2f GiB (auto: MemTotal %.2f GiB, MemAvailable %.2f GiB, cap %.2f GiB)\n",
+                __func__, ram_budget / 1024.0 / 1024.0 / 1024.0,
+                ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0,
                 ram_cap / 1024.0 / 1024.0 / 1024.0);
-        ram_budget = ram_cap;
+    } else {
+        ram_budget = llama_moe_stream_explicit_budget(ram_budget, ram_total);
+        if (ram_budget_asked > ram_budget) {
+            LLAMA_LOG_WARN("%s: host mirror budget %.2f GiB clamped to %.2f GiB (MemTotal %.2f GiB minus %.2f GiB reserve)\n",
+                    __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
+                    ram_total / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_TOTAL_RESERVE / 1024.0 / 1024.0 / 1024.0);
+        }
+        if (ram_free > 0 && ram_budget_asked > ram_free) {
+            LLAMA_LOG_WARN("%s: host mirror budget asked %.2f GiB exceeds MemAvailable %.2f GiB; the KV cache and the GPU copies are not allocated yet\n",
+                    __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0);
+        }
+        LLAMA_LOG_INFO("%s: host mirror budget asked %.2f GiB, granted %.2f GiB, cap %.2f GiB\n",
+                __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
+                ram_cap / 1024.0 / 1024.0 / 1024.0);
     }
     if (ram_budget == 0) {
         return;
     }
+
+    // budget really granted: ram_budget is the effective value after the RAM cap
+    const uint64_t budget_granted = ram_budget;
 
     const int64_t t_start = ggml_time_us();
 
@@ -483,9 +582,48 @@ void llama_moe_stream::fill_host_mirror() {
 
     const uint64_t budget_per_layer = ram_budget / n_mirror_layers;
 
-    uint32_t n_layers   = 0;
-    size_t   n_mirrored = 0;
-    bool     pinned     = true;
+    uint32_t n_layers     = 0;
+    size_t   n_mirrored   = 0;
+    uint32_t n_pinned     = 0;                 // layers served by pinned host memory
+    uint32_t n_pageable   = 0;                 // layers served by pageable host memory
+    size_t   nb_min       = SIZE_MAX;          // one expert, per layer
+    size_t   nb_max       = 0;                 // one expert, per layer
+    size_t   nb_cand      = 0;                 // layers that were candidates for a job
+    uint64_t nb_cand_sum  = 0;                 // one expert bytes per candidate layer, summed
+    std::vector<uint64_t> nb_one_experts;      // one expert per candidate layer
+
+    // reasons a layer gets no mirror job; the first skip keeps its key values for the warning
+    enum skip_reason {
+        SKIP_HOST_CACHE, // the cache already lives in host memory
+        SKIP_EXPERT_ZERO, // the layer reports no expert bytes
+        SKIP_BUDGET_ZERO, // the per-layer budget cannot hold one expert
+        SKIP_OVERFLOW,   // the mirror size overflows size_t
+        SKIP_ALLOC_FAIL, // the host buffer cannot be allocated
+        SKIP_NO_HOST_BASE, // the host buffer exposes no host pointer
+        SKIP_COUNT,
+    };
+    static const char * const skip_names[SKIP_COUNT] = {
+        "cache already in host memory", "no expert bytes", "budget too small",
+        "size overflow", "allocation failed", "no host base",
+    };
+    uint32_t n_skip[SKIP_COUNT] = { 0 };
+    int32_t  first_skip        = -1;
+    int32_t  first_skip_reason = -1;
+    uint32_t first_skip_n_host = 0;
+    double   first_skip_budget = 0.0;
+    double   first_skip_expert = 0.0;
+
+    // count a skip and keep the key values of the first one
+    auto record_skip = [&](skip_reason r, int32_t il, uint32_t n_host_expert, double nb_expert) {
+        n_skip[r]++;
+        if (first_skip < 0) {
+            first_skip        = il;
+            first_skip_reason = r;
+            first_skip_n_host = n_host_expert;
+            first_skip_budget = budget_per_layer / 1024.0 / 1024.0;
+            first_skip_expert = nb_expert / 1024.0 / 1024.0;
+        }
+    };
 
     for (auto & sl_ptr : layers) {
         if (sl_ptr == nullptr) {
@@ -494,28 +632,45 @@ void llama_moe_stream::fill_host_mirror() {
         auto & sl = *sl_ptr;
 
         if (ggml_backend_buffer_is_host(sl.weights[0].cache->buffer)) {
+            record_skip(SKIP_HOST_CACHE, sl.il, 0, 0.0);
             continue;
         }
 
         const size_t   nb_expert = expert_bytes(sl);
         const uint32_t n_expert  = sl.n_expert;
-        if (nb_expert == 0) {
+        if (nb_expert == 0 || n_expert == 0) {
+            record_skip(SKIP_EXPERT_ZERO, sl.il, 0, 0.0);
             continue;
         }
 
-        const uint32_t n_host_expert = (uint32_t) std::min<uint64_t>(n_expert, budget_per_layer / nb_expert);
+        const size_t nb_one = nb_expert / n_expert; // one expert, not the layer total
+        nb_cand++;
+        nb_cand_sum += nb_one;
+        nb_one_experts.push_back(nb_one);
+        nb_min = std::min(nb_min, nb_one);
+        nb_max = std::max(nb_max, nb_one);
+
+        const uint32_t n_host_expert = llama_moe_stream_layer_share(budget_per_layer, nb_expert, n_expert);
         if (n_host_expert == 0) {
+            record_skip(SKIP_BUDGET_ZERO, sl.il, 0, nb_expert);
+            LLAMA_LOG_WARN("%s: layer %d skipped: budget share %.2f MiB cannot hold one expert (%.2f MiB)\n",
+                    __func__, sl.il, budget_per_layer / 1024.0 / 1024.0, nb_expert / 1024.0 / 1024.0);
             continue;
         }
         if (nb_expert > SIZE_MAX / n_host_expert) {
-            LLAMA_LOG_WARN("%s: host mirror size overflows at layer %d, layer reads from file\n", __func__, sl.il);
+            record_skip(SKIP_OVERFLOW, sl.il, n_host_expert, nb_expert);
+            if (debug) {
+                LLAMA_LOG_DEBUG("%s: layer %d skipped (%s): n_expert = %u, nb_expert = %.2f MiB, n_host_expert = %u, budget_per_layer = %.2f MiB\n",
+                        __func__, sl.il, skip_names[SKIP_OVERFLOW], n_expert, nb_expert / 1024.0 / 1024.0,
+                        n_host_expert, budget_per_layer / 1024.0 / 1024.0);
+            }
             continue;
         }
 
         const size_t nb_layer = (size_t) n_host_expert*nb_expert;
 
-        // prefer a pinned host buffer so the mirror feeds device copies directly; fall back to
-        // pageable host memory when the device does not expose one
+        // prefer a pinned host buffer so the mirror feeds device copies directly, then pageable
+        // host memory, then the layer is skipped
         const ggml_backend_buffer_type_t cache_buft = ggml_backend_buffer_get_type(sl.weights[0].cache->buffer);
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(cache_buft);
         ggml_backend_dev_props props = {};
@@ -523,25 +678,47 @@ void llama_moe_stream::fill_host_mirror() {
             ggml_backend_dev_get_props(dev, &props);
         }
         ggml_backend_buffer_type_t buft = dev != nullptr && props.caps.host_buffer ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-        bool layer_pinned = buft != nullptr && buft != ggml_backend_cpu_buffer_type() && ggml_backend_buft_is_host(buft);
+        bool layer_pinned = llama_moe_stream_use_pinned_host_buffer(moe_stream_force_pageable(),
+                props.caps.host_buffer, buft == ggml_backend_cpu_buffer_type(),
+                buft != nullptr && ggml_backend_buft_is_host(buft));
         if (!layer_pinned) {
             buft = ggml_backend_cpu_buffer_type();
         }
 
-        ggml_backend_buffer_ptr buf { ggml_backend_buft_alloc_buffer(buft, nb_layer) };
+        ggml_backend_buffer_ptr buf;
+        if (layer_pinned) {
+            buf.reset(ggml_backend_buft_alloc_buffer(buft, nb_layer));
+        }
         if (!buf) {
+            // a pinned allocation can fail under pressure; the mirror still works pageable
+            buft = ggml_backend_cpu_buffer_type();
+            layer_pinned = false;
+            buf.reset(ggml_backend_buft_alloc_buffer(buft, nb_layer));
+        }
+        if (!buf) {
+            record_skip(SKIP_ALLOC_FAIL, sl.il, n_host_expert, nb_expert);
             LLAMA_LOG_WARN("%s: host mirror allocation failed at layer %d, layer reads from file\n", __func__, sl.il);
             continue;
         }
 
         uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf.get());
         if (base == nullptr || !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buf.get()))) {
+            record_skip(SKIP_NO_HOST_BASE, sl.il, n_host_expert, nb_expert);
+            if (debug) {
+                LLAMA_LOG_DEBUG("%s: layer %d skipped (%s): n_expert = %u, nb_expert = %.2f MiB, n_host_expert = %u, %.2f MiB, budget_per_layer = %.2f MiB\n",
+                        __func__, sl.il, skip_names[SKIP_NO_HOST_BASE], n_expert, nb_expert / 1024.0 / 1024.0,
+                        n_host_expert, nb_layer / 1024.0 / 1024.0, budget_per_layer / 1024.0 / 1024.0);
+            }
             LLAMA_LOG_WARN("%s: host mirror buffer has no host base at layer %d, layer reads from file\n", __func__, sl.il);
             continue;
         }
         // a pinned allocator can fall back to pageable memory; report the memory really used
         layer_pinned = layer_pinned && ggml_backend_buffer_get_type(buf.get()) == buft;
-        pinned = pinned && layer_pinned;
+        if (layer_pinned) {
+            n_pinned++;
+        } else {
+            n_pageable++;
+        }
 
         for (auto & wt : sl.weights) {
             jobs.push_back({ &wt, 0, n_host_expert, base });
@@ -554,7 +731,50 @@ void llama_moe_stream::fill_host_mirror() {
     }
 
     if (jobs.empty()) {
-        LLAMA_LOG_WARN("%s: no layer could be mirrored, host mirror disabled\n", __func__);
+        if (n_mirror_layers == 0) {
+            if (n_host > 0 && n_device == 0) {
+                LLAMA_LOG_WARN("%s: expert cache is in host memory, host mirror is redundant -- disabled\n", __func__);
+            }
+            return;
+        }
+
+        const char * first_name = first_skip_reason >= 0 ? skip_names[first_skip_reason] : "none";
+
+        if (n_skip[SKIP_BUDGET_ZERO] == n_mirror_layers) {
+            const double nb_mean = nb_cand > 0 ? nb_cand_sum / (double) nb_cand : 0.0;
+            // a bare --moe-stream-ram N means N bytes, often meant as GiB
+            static const char * budget_hint = !ram_auto && ram_budget_asked > 0 && ram_budget_asked < 1024*1024
+                    ? ", the value has no G/M suffix, so it was read as bytes: add G/M or use auto" : "";
+            char asked[64];
+            if (ram_auto) {
+                snprintf(asked, sizeof(asked), "auto");
+            } else {
+                snprintf(asked, sizeof(asked), "%" PRIu64 " B", ram_budget_asked);
+            }
+            LLAMA_LOG_WARN("%s: host mirror budget %.2f GiB (asked %s%s; RAM available %.2f, cap %.2f) cannot hold one expert per layer: %.2f MiB per layer over %u layer(s), one expert is %.2f to %.2f MiB (mean %.2f MiB) -- one expert on each layer needs %.2f GiB, raise --moe-stream-ram\n",
+                    __func__, budget_granted / 1024.0 / 1024.0 / 1024.0, asked, budget_hint,
+                    ram_free / 1024.0 / 1024.0 / 1024.0, ram_cap / 1024.0 / 1024.0 / 1024.0,
+                    budget_per_layer / 1024.0 / 1024.0, n_mirror_layers,
+                    nb_min / 1024.0 / 1024.0, nb_max / 1024.0 / 1024.0, nb_mean / 1024.0 / 1024.0,
+                    llama_moe_stream_mirror_one_expert_budget(nb_one_experts.data(), nb_one_experts.size()) / 1024.0 / 1024.0 / 1024.0);
+        } else {
+            // compact list of the reasons that actually occurred
+            std::string reason;
+            uint32_t n_skip_total = 0;
+            for (int r = 0; r < SKIP_COUNT; ++r) {
+                if (n_skip[r] == 0) {
+                    continue;
+                }
+                reason += reason.empty() ? "" : ", ";
+                reason += format("%u %s", n_skip[r], skip_names[r]);
+                n_skip_total += n_skip[r];
+            }
+            LLAMA_LOG_WARN("%s: no job created: %u/%u layer(s) skipped (%s); first: layer %d %s (n_host_expert %u), budget_per_layer %.2f MiB, one expert %.2f MiB (budget %.2f GiB, RAM available %.2f, cap %.2f)\n",
+                    __func__, n_skip_total, n_mirror_layers,
+                    reason.c_str(), first_skip, first_name, first_skip_n_host,
+                    first_skip_budget, first_skip_expert,
+                    budget_granted / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0, ram_cap / 1024.0 / 1024.0 / 1024.0);
+        }
         host_bufs.clear();
         return;
     }
@@ -622,7 +842,8 @@ void llama_moe_stream::fill_host_mirror() {
             t.join();
         }
         host_bufs.clear();
-        throw std::runtime_error("MoE expert streaming: failed to start the host mirror fill threads");
+        LLAMA_LOG_WARN("%s: cannot start the host mirror fill threads, host mirror disabled\n", __func__);
+        return;
     }
     fill_worker();
     for (auto & t : fill_threads) {
@@ -642,14 +863,15 @@ void llama_moe_stream::fill_host_mirror() {
         j.wt->host_last  = j.last;
     }
 
-    LLAMA_LOG_INFO("%s: expert host mirror = %.2f GiB over %u layers (%s, %.2f s)\n",
-            __func__, n_mirrored / 1024.0 / 1024.0 / 1024.0, n_layers, pinned ? "pinned" : "pageable",
+    LLAMA_LOG_INFO("%s: expert host mirror = %.2f GiB over %u layers (pinned %u, pageable %u, %.2f s)\n",
+            __func__, n_mirrored / 1024.0 / 1024.0 / 1024.0, n_layers, n_pinned, n_pageable,
             (ggml_time_us() - t_start)/1e6);
 }
 
-// allocate the hot host cache: n_host_slots slabs per device layer, left empty at load time. The
+// allocate the hot host cache: n_host_slots slabs per device layer, left empty when allocated. The
 // I/O workers fill slots on admitted misses and evict them by hotness + LRU. A pinned host buffer
-// is used when the device exposes one, pageable host memory otherwise.
+// is used when the device exposes one, pageable host memory otherwise. A layer whose budget share
+// covers all its experts gets n_expert slots, i.e. a complete mirror with no eviction.
 void llama_moe_stream::setup_host_cache() {
     if (!ram_hot) {
         return;
@@ -658,21 +880,37 @@ void llama_moe_stream::setup_host_cache() {
         throw std::runtime_error("MoE expert streaming: --moe-stream-ram-policy hot requires --moe-stream-ram N|auto");
     }
 
-    const uint64_t ram_free = llama_moe_stream_phys_avail();
-    const uint64_t ram_cap  = ram_free > 0 ? ram_free * MOE_STREAM_RAM_FREE_PERCENT / 100 : 0;
+    const uint64_t ram_budget_asked = ram_budget;
+    const uint64_t ram_total = llama_moe_stream_phys_total();
+    const uint64_t ram_free  = llama_moe_stream_phys_avail();
+    // safety cap on MemTotal, never a budget by itself; 0 when MemTotal is unknown
+    const uint64_t ram_cap   = ram_total > MOE_STREAM_RAM_TOTAL_RESERVE ? ram_total - MOE_STREAM_RAM_TOTAL_RESERVE : 0;
 
     if (ram_auto) {
-        if (ram_cap == 0) {
-            throw std::runtime_error("MoE expert streaming: cannot read available physical RAM for the host cache budget");
+        ram_budget = llama_moe_stream_auto_budget(ram_total, ram_free);
+        if (ram_budget == 0) {
+            throw std::runtime_error(format(
+                    "MoE expert streaming: cannot size the auto host cache budget (MemTotal %.2f GiB, MemAvailable %.2f GiB)",
+                    ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0));
         }
-        ram_budget = ram_cap;
-        LLAMA_LOG_INFO("%s: host cache budget = %.2f GiB (%" PRIu64 "%% of available physical RAM)\n",
-                __func__, ram_budget / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_FREE_PERCENT);
-    } else if (ram_cap > 0 && ram_budget > ram_cap) {
-        LLAMA_LOG_WARN("%s: host cache budget %.2f GiB exceeds %" PRIu64 "%% of available physical RAM (%.2f GiB), clamping\n",
-                __func__, ram_budget / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_FREE_PERCENT,
+        LLAMA_LOG_INFO("%s: host cache budget = %.2f GiB (auto: MemTotal %.2f GiB, MemAvailable %.2f GiB, cap %.2f GiB)\n",
+                __func__, ram_budget / 1024.0 / 1024.0 / 1024.0,
+                ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0,
                 ram_cap / 1024.0 / 1024.0 / 1024.0);
-        ram_budget = ram_cap;
+    } else {
+        ram_budget = llama_moe_stream_explicit_budget(ram_budget, ram_total);
+        if (ram_budget_asked > ram_budget) {
+            LLAMA_LOG_WARN("%s: host cache budget %.2f GiB clamped to %.2f GiB (MemTotal %.2f GiB minus %.2f GiB reserve)\n",
+                    __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
+                    ram_total / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_TOTAL_RESERVE / 1024.0 / 1024.0 / 1024.0);
+        }
+        if (ram_free > 0 && ram_budget_asked > ram_free) {
+            LLAMA_LOG_WARN("%s: host cache budget asked %.2f GiB exceeds MemAvailable %.2f GiB; the KV cache and the GPU copies are not allocated yet\n",
+                    __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0);
+        }
+        LLAMA_LOG_INFO("%s: host cache budget asked %.2f GiB, granted %.2f GiB, cap %.2f GiB\n",
+                __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
+                ram_cap / 1024.0 / 1024.0 / 1024.0);
     }
     if (ram_budget == 0) {
         throw std::runtime_error("MoE expert streaming: host cache budget is empty");
@@ -726,7 +964,8 @@ void llama_moe_stream::setup_host_cache() {
     uint32_t n_full_layers = 0;
     uint32_t n_slots_max   = 0;
     size_t   n_allocated   = 0;
-    bool     pinned        = true;
+    uint32_t n_pinned      = 0; // layers served by pinned host memory
+    uint32_t n_pageable    = 0; // layers served by pageable host memory
 
     // drop every host cache reference before an error unwinds, so no partial tier stays visible
     auto disable = [&]() {
@@ -758,20 +997,15 @@ void llama_moe_stream::setup_host_cache() {
             continue;
         }
 
-        const uint32_t n_host_expert = (uint32_t) std::min<uint64_t>(n_expert, budget_per_layer / nb_expert);
+        const uint32_t n_host_expert = llama_moe_stream_layer_share(budget_per_layer, nb_expert, n_expert);
         if (n_host_expert == 0) {
-            disable();
-            throw std::runtime_error(format(
-                    "MoE expert streaming: host cache budget %.2f GiB cannot hold one expert per layer "
-                    "(layer %d needs %.2f MiB); raise --moe-stream-ram",
-                    ram_budget / 1024.0 / 1024.0 / 1024.0, sl.il, nb_expert / 1024.0 / 1024.0));
-        }
-        if (n_host_expert >= n_expert) {
-            // this budget would already mirror every expert of this layer: a dynamic tier there
-            // can only add indirection, so keep the layer on the device cache and its file reads
-            n_full_layers++;
+            LLAMA_LOG_WARN("%s: layer %d skipped: budget share %.2f MiB cannot hold one expert (%.2f MiB); raise --moe-stream-ram\n",
+                    __func__, sl.il, budget_per_layer / 1024.0 / 1024.0, nb_expert / 1024.0 / 1024.0);
             continue;
         }
+        // a share that covers every expert still gets a cache: the slab is a 1:1 mirror of the
+        // layer, so once every slot is resident no expert can miss and no eviction happens
+        const bool full_layer = n_host_expert >= n_expert;
         if (nb_expert > SIZE_MAX / n_host_expert) {
             disable();
             throw std::runtime_error(format("MoE expert streaming: host cache size overflows at layer %d", sl.il));
@@ -779,7 +1013,8 @@ void llama_moe_stream::setup_host_cache() {
 
         const size_t nb_layer = (size_t) n_host_expert*nb_expert;
 
-        // prefer a pinned host buffer so the cache feeds device copies directly
+        // prefer a pinned host buffer so the cache feeds device copies directly, then pageable
+        // host memory, then the layer is skipped
         const ggml_backend_buffer_type_t cache_buft = ggml_backend_buffer_get_type(sl.weights[0].cache->buffer);
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(cache_buft);
         ggml_backend_dev_props props = {};
@@ -787,31 +1022,40 @@ void llama_moe_stream::setup_host_cache() {
             ggml_backend_dev_get_props(dev, &props);
         }
         ggml_backend_buffer_type_t buft = dev != nullptr && props.caps.host_buffer ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-        bool layer_pinned = buft != nullptr && buft != ggml_backend_cpu_buffer_type() && ggml_backend_buft_is_host(buft);
+        bool layer_pinned = llama_moe_stream_use_pinned_host_buffer(moe_stream_force_pageable(),
+                props.caps.host_buffer, buft == ggml_backend_cpu_buffer_type(),
+                buft != nullptr && ggml_backend_buft_is_host(buft));
         if (!layer_pinned) {
             buft = ggml_backend_cpu_buffer_type();
         }
 
-        ggml_backend_buffer_ptr buf { ggml_backend_buft_alloc_buffer(buft, nb_layer) };
-        if (!buf && layer_pinned) {
+        ggml_backend_buffer_ptr buf;
+        if (layer_pinned) {
+            buf.reset(ggml_backend_buft_alloc_buffer(buft, nb_layer));
+        }
+        if (!buf) {
             // a pinned allocation can fail under pressure; the tier still works pageable
             buft = ggml_backend_cpu_buffer_type();
             layer_pinned = false;
             buf.reset(ggml_backend_buft_alloc_buffer(buft, nb_layer));
         }
         if (!buf) {
-            disable();
-            throw std::runtime_error(format("MoE expert streaming: failed to allocate the host cache at layer %d", sl.il));
+            LLAMA_LOG_WARN("%s: host cache allocation failed at layer %d, layer has no host slots\n", __func__, sl.il);
+            continue;
         }
 
         uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf.get());
         if (base == nullptr || !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buf.get()))) {
-            disable();
-            throw std::runtime_error(format("MoE expert streaming: host cache buffer has no host base at layer %d", sl.il));
+            LLAMA_LOG_WARN("%s: host cache buffer has no host base at layer %d, layer has no host slots\n", __func__, sl.il);
+            continue;
         }
         // a pinned allocator can fall back to pageable memory; report the memory really used
         layer_pinned = layer_pinned && ggml_backend_buffer_get_type(buf.get()) == buft;
-        pinned = pinned && layer_pinned;
+        if (layer_pinned) {
+            n_pinned++;
+        } else {
+            n_pageable++;
+        }
 
         for (auto & wt : sl.weights) {
             wt.host_cache = base;
@@ -833,24 +1077,25 @@ void llama_moe_stream::setup_host_cache() {
         n_allocated += nb_layer;
         n_slots_max  = std::max(n_slots_max, n_host_expert);
         n_layers++;
+        if (full_layer) {
+            n_full_layers++;
+        }
     }
 
     if (n_layers == 0) {
         disable();
         throw std::runtime_error(format(
-                "MoE expert streaming: --moe-stream-ram-policy hot adds nothing here: the %.2f GiB budget "
-                "would already mirror every expert of all %u streamed layers; use the default static policy "
-                "or lower --moe-stream-ram",
-                ram_budget / 1024.0 / 1024.0 / 1024.0, n_mirror_layers));
-    }
-    if (n_full_layers > 0) {
-        LLAMA_LOG_WARN("%s: host cache budget already covers every expert of %u layer(s), hot tier disabled there\n",
-                __func__, n_full_layers);
+                "MoE expert streaming: no streamed layer can hold one expert with the %.2f GiB host cache "
+                "budget; raise --moe-stream-ram",
+                ram_budget / 1024.0 / 1024.0 / 1024.0));
     }
 
-    LLAMA_LOG_INFO("%s: dynamic host cache = %.2f GiB over %u layers, up to %u slots per layer (%s, %.2f s)\n",
+    LLAMA_LOG_INFO("%s: %u layer(s) fully covered by the host tier, %u partial\n",
+            __func__, n_full_layers, n_layers - n_full_layers);
+
+    LLAMA_LOG_INFO("%s: dynamic host cache = %.2f GiB over %u layers, up to %u slots per layer (pinned %u, pageable %u, %.2f s)\n",
             __func__, n_allocated / 1024.0 / 1024.0 / 1024.0, n_layers, n_slots_max,
-            pinned ? "pinned" : "pageable", (ggml_time_us() - t_start)/1e6);
+            n_pinned, n_pageable, (ggml_time_us() - t_start)/1e6);
 }
 
 // hot-seeded policy: copy the experts the static mirror would hold into the dynamic host cache,
@@ -994,6 +1239,23 @@ void llama_moe_stream::fill_host_cache_seed() {
 
     LLAMA_LOG_INFO("%s: seeded host cache = %.2f GiB over %u layers (%.2f s)\n",
             __func__, n_seeded / 1024.0 / 1024.0 / 1024.0, n_layers, (ggml_time_us() - t_start)/1e6);
+}
+
+// auto policy: the budget depends on MemAvailable after the first context allocated its KV cache
+// and compute buffers, so the tier is allocated here instead of at load time. Runs once: a later
+// context reuses the frozen budget and the filled tier.
+void llama_moe_stream::alloc_auto_host_ram() {
+    if (!ram_auto || ram_auto_done) {
+        return;
+    }
+    ram_auto_done = true;
+
+    if (ram_hot) {
+        setup_host_cache();
+        fill_host_cache_seed();
+    } else {
+        fill_host_mirror();
+    }
 }
 
 void llama_moe_stream::open_files(const std::vector<std::string> & paths) {

@@ -2506,7 +2506,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 pimpl->moe_stream->open_files(paths);
                 pimpl->moe_stream->clamp_io_staging();
                 pimpl->moe_stream->alloc_bufs(false);
-                if (pimpl->moe_stream->ram_hot) {
+                if (pimpl->moe_stream->ram_auto) {
+                    // the auto budget is read at the first context, after its KV and compute buffers
+                    LLAMA_LOG_INFO("%s: host RAM tier: auto budget, allocated at the first context\n", __func__);
+                } else if (pimpl->moe_stream->ram_hot) {
                     pimpl->moe_stream->setup_host_cache();
                     pimpl->moe_stream->fill_host_cache_seed();
                 } else {
