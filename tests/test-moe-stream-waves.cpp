@@ -107,28 +107,23 @@ static void check_budget() {
     const uint64_t GiB = 1024ull*1024*1024;
     const int failures_before = n_failed;
 
-    // auto: min(MemTotal - 10 GiB, MemAvailable_post - 5 GiB)
-    CHECK(llama_moe_stream_auto_budget(24*GiB, 22*GiB) == 14*GiB);
-    CHECK(llama_moe_stream_auto_budget(122*GiB, 115*GiB) == 110*GiB);
-    CHECK(llama_moe_stream_auto_budget(8*GiB, 20*GiB) == 0);
-    CHECK(llama_moe_stream_auto_budget(0, 20*GiB) == 15*GiB);
-    CHECK(llama_moe_stream_auto_budget(24*GiB, 4*GiB) == 0);
-    CHECK(llama_moe_stream_auto_budget(24*GiB, 0) == 0);
+    // PLE reserve: max(5% of MemTotal, a quarter of the table), bounded by [1 GiB, min(MemTotal/4, 32 GiB)]
+    CHECK(llama_moe_stream_ple_reserve(122*GiB, 0) == 0);
+    CHECK(llama_moe_stream_ple_reserve(122*GiB, 118*GiB) == (118*GiB)/4);
+    CHECK(llama_moe_stream_ple_reserve(122*GiB, 2*GiB) == (122*GiB)/20);
+    CHECK(llama_moe_stream_ple_reserve(122*GiB, 400*GiB) == (122*GiB)/4);
+    CHECK(llama_moe_stream_ple_reserve(0, 40*GiB) == 10*GiB);
+    CHECK(llama_moe_stream_ple_reserve(8*GiB, 100*GiB) == 2*GiB);
 
-    // the exact bounds: 10 GiB of total and 5 GiB of available leave nothing
-    CHECK(llama_moe_stream_auto_budget(10*GiB, 100*GiB) == 0);
-    CHECK(llama_moe_stream_auto_budget(100*GiB, 5*GiB) == 0);
-    CHECK(llama_moe_stream_auto_budget(10*GiB + 1, 5*GiB + 1) == 1);
-    // no unsigned underflow below the reserves
-    CHECK(llama_moe_stream_auto_budget(1, 1) == 0);
-    CHECK(llama_moe_stream_auto_budget(0, 1) == 0);
-
-    // explicit N: kept unless MemTotal caps it, never rewritten by a ratio
-    CHECK(llama_moe_stream_explicit_budget(200*GiB, 0) == 200*GiB);
-    CHECK(llama_moe_stream_explicit_budget(200*GiB, 122*GiB) == 112*GiB);
-    CHECK(llama_moe_stream_explicit_budget(1*GiB, 122*GiB) == 1*GiB);
-    CHECK(llama_moe_stream_explicit_budget(200*GiB, 8*GiB) == 0);
-    CHECK(llama_moe_stream_explicit_budget(0, 122*GiB) == 0);
+    // budget: MemAvailable minus the PLE and OS reserves, never more than the expert bytes
+    CHECK(llama_moe_stream_ram_budget(122*GiB, 115*GiB, 118*GiB, 200*GiB) == 115*GiB - (118*GiB)/4 - 2*GiB);
+    CHECK(llama_moe_stream_ram_budget(122*GiB, 115*GiB, 0, 200*GiB) == 113*GiB);
+    CHECK(llama_moe_stream_ram_budget(122*GiB, 115*GiB, 118*GiB, 10*GiB) == 10*GiB);
+    CHECK(llama_moe_stream_ram_budget(122*GiB, 0, 118*GiB, 200*GiB) == 0);
+    CHECK(llama_moe_stream_ram_budget(122*GiB, 5*GiB, 118*GiB, 200*GiB) == 0);
+    CHECK(llama_moe_stream_ram_budget(0, 100*GiB, 40*GiB, 200*GiB) == 88*GiB);
+    CHECK(llama_moe_stream_ram_budget(8*GiB, 6*GiB, 100*GiB, 200*GiB) == 2*GiB);
+    CHECK(llama_moe_stream_ram_budget(122*GiB, 115*GiB, 118*GiB, 0) == 0);
 
     // per-layer share: budget split evenly, capped by the expert count, 0 means skip
     // 100 MiB over 10 layers = 10 MiB per layer, one expert is 2 MiB -> 5 experts

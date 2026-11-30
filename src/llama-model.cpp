@@ -2315,6 +2315,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (pimpl->moe_stream) {
+        pimpl->moe_stream->ple_bytes = per_layer_tok_embd != nullptr ? ggml_nbytes(per_layer_tok_embd) : 0;
         if (pimpl->moe_stream->ctxs.empty()) {
             LLAMA_LOG_WARN("%s: no streamable expert tensors found -- MoE expert streaming disabled\n", __func__);
             pimpl->moe_stream.reset();
