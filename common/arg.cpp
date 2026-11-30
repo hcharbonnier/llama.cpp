@@ -2868,8 +2868,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-stream-ram"}, "N[K|M|G]|auto",
         "host RAM tier for --moe-stream: memory budget holding the experts the device cache does not keep, "
         "as a static mirror by default or as a dynamic cache with --moe-stream-ram-policy hot; 'auto' sizes "
-        "the tier at the first context as min(MemTotal - 10 GiB, MemAvailable - 5 GiB), MemAvailable being "
-        "read once the KV cache and compute buffers are allocated; implies --moe-stream (default: 0, disabled)",
+        "the tier at the first context as MemAvailable minus a PLE reserve and 2 GiB for the OS, capped by "
+        "the streamed expert bytes, MemAvailable being read once the KV cache and compute buffers are "
+        "allocated; implies --moe-stream (default: 0, disabled)",
         [](common_params & params, const std::string & value) {
             params.moe_stream.enabled = true;
             if (value == "auto") {

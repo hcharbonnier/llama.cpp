@@ -32,8 +32,10 @@ static const uint32_t MOE_STREAM_IO_THREADS_DEFAULT = 16;
 static const uint32_t MOE_STREAM_IO_THREADS_MAX     = 32;
 static const int64_t  MOE_STREAM_HOT_DECAY_TOKENS   = 64;
 static const size_t   MOE_STREAM_STAGING_MAX        = 1ull*1024*1024*1024; // cap on the total staging of the I/O workers
-static const uint64_t MOE_STREAM_RAM_TOTAL_RESERVE   = 10ull*1024*1024*1024; // keep this much of MemTotal free for the rest of the system
-static const uint64_t MOE_STREAM_RAM_AVAIL_RESERVE   =  5ull*1024*1024*1024; // keep this much of MemAvailable for what is allocated after the tier
+static const uint64_t MOE_STREAM_RAM_OS_RESERVE      =  2ull*1024*1024*1024; // keep this much of MemAvailable free for the OS
+static const uint64_t MOE_STREAM_RAM_PLE_DIV         = 4; // the PLE reserve is a quarter of the per-layer table
+static const uint64_t MOE_STREAM_RAM_PLE_MIN         =  1ull*1024*1024*1024; // lower bound of the PLE reserve
+static const uint64_t MOE_STREAM_RAM_PLE_MAX         = 32ull*1024*1024*1024; // upper bound of the PLE reserve
 static const size_t   MOE_STREAM_FILL_CHUNK         = 64ull*1024*1024; // bulk read size of the load-time mirror fill
 static const int32_t  MOE_STREAM_FILL_THREADS_MAX   = 8;
 
@@ -132,28 +134,31 @@ static uint64_t llama_moe_stream_phys_avail() {
 #endif
 }
 
-// host RAM tier budget of the auto policy; avail_post is read after the KV cache and the compute
-// buffers are allocated, and 0 means the figure is unknown
-uint64_t llama_moe_stream_auto_budget(uint64_t total, uint64_t avail_post) {
-    if (avail_post == 0) {
+// PLE reserve: max(5% of MemTotal, a quarter of the PLE table), bounded by [1 GiB, min(MemTotal/4, 32 GiB)]; 0 when the model has no such table
+uint64_t llama_moe_stream_ple_reserve(uint64_t total, uint64_t ple_bytes) {
+    if (ple_bytes == 0) {
         return 0;
     }
-    const uint64_t from_avail = avail_post > MOE_STREAM_RAM_AVAIL_RESERVE ? avail_post - MOE_STREAM_RAM_AVAIL_RESERVE : 0;
-    if (total == 0) {
-        return from_avail;
+    const uint64_t from_ram   = total / 20;                 // 5% of MemTotal
+    const uint64_t from_table = ple_bytes / MOE_STREAM_RAM_PLE_DIV;
+    uint64_t rsv = std::max(from_ram, from_table);
+    uint64_t cap = MOE_STREAM_RAM_PLE_MAX;
+    if (total > 0) {
+        cap = std::min(cap, total / 4);
     }
-    const uint64_t from_total = total > MOE_STREAM_RAM_TOTAL_RESERVE ? total - MOE_STREAM_RAM_TOTAL_RESERVE : 0;
-    return std::min(from_total, from_avail);
+    rsv = std::min(rsv, cap);
+    return std::max(rsv, MOE_STREAM_RAM_PLE_MIN);
 }
 
-// budget granted to an explicit N: the request is kept unless MemTotal - 10 GiB caps it lower;
-// 0 total means MemTotal is unknown, so there is no cap
-uint64_t llama_moe_stream_explicit_budget(uint64_t asked, uint64_t total) {
-    const uint64_t cap = total > MOE_STREAM_RAM_TOTAL_RESERVE ? total - MOE_STREAM_RAM_TOTAL_RESERVE : 0;
-    if (total == 0) {
-        return asked;
+// host RAM tier budget: MemAvailable minus the PLE reserve and 2 GiB for the OS, capped by the expert bytes; 0 available means unknown
+uint64_t llama_moe_stream_ram_budget(uint64_t total, uint64_t avail, uint64_t ple_bytes, uint64_t expert_bytes) {
+    if (avail == 0) {
+        return 0;
     }
-    return std::min(asked, cap);
+    const uint64_t ple_rsv = llama_moe_stream_ple_reserve(total, ple_bytes);
+    const uint64_t reserve = ple_rsv + MOE_STREAM_RAM_OS_RESERVE;
+    const uint64_t budget  = avail > reserve ? avail - reserve : 0;
+    return std::min(budget, expert_bytes);
 }
 
 // experts of one layer that a budget share can hold; 0 means the layer gets no host slab
@@ -499,34 +504,80 @@ void llama_moe_stream::fill_host_mirror() {
 
     const uint64_t ram_total = llama_moe_stream_phys_total();
     const uint64_t ram_free  = llama_moe_stream_phys_avail();
-    // safety cap on MemTotal, never a budget by itself; 0 when MemTotal is unknown
-    const uint64_t ram_cap   = ram_total > MOE_STREAM_RAM_TOTAL_RESERVE ? ram_total - MOE_STREAM_RAM_TOTAL_RESERVE : 0;
+
+    auto expert_bytes = [](const llama_moe_stream_layer & sl) {
+        uint64_t nb = 0;
+        for (const auto & wt : sl.weights) {
+            nb += wt.nb_expert;
+        }
+        return nb;
+    };
+
+    uint32_t n_mirror_layers = 0;
+    uint32_t n_device        = 0;
+    uint32_t n_host          = 0;
+    uint64_t expert_total    = 0;
+
+    for (const auto & sl_ptr : layers) {
+        if (sl_ptr == nullptr) {
+            continue;
+        }
+        const auto & sl = *sl_ptr;
+
+        if (ggml_backend_buffer_is_host(sl.weights[0].cache->buffer)) {
+            n_host++;
+            continue; // the cache already lives in RAM, a mirror would duplicate it
+        }
+        n_device++;
+        const uint64_t nb = expert_bytes(sl);
+        if (nb > 0) {
+            n_mirror_layers++;
+            expert_total += nb * sl.n_expert;
+        }
+    }
+
+    if (n_mirror_layers == 0) {
+        if (n_host > 0 && n_device == 0) {
+            LLAMA_LOG_WARN("%s: expert cache is in host memory, host mirror is redundant -- disabled\n", __func__);
+        }
+        return;
+    }
+
+    const uint64_t ple_rsv = llama_moe_stream_ple_reserve(ram_total, ple_bytes);
+    const uint64_t ram_cap = llama_moe_stream_ram_budget(ram_total, ram_free, ple_bytes, expert_total);
 
     if (ram_auto) {
-        ram_budget = llama_moe_stream_auto_budget(ram_total, ram_free);
+        ram_budget = ram_cap;
         if (ram_budget == 0) {
-            LLAMA_LOG_WARN("%s: cannot size the auto host mirror budget (MemTotal %.2f GiB, MemAvailable %.2f GiB), host mirror disabled\n",
-                    __func__, ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0);
+            LLAMA_LOG_WARN("%s: cannot size the auto host mirror budget (MemTotal %.2f GiB, MemAvailable %.2f GiB, PLE reserve %.2f GiB, OS reserve %.2f GiB), host mirror disabled\n",
+                    __func__, ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0,
+                    ple_rsv / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_OS_RESERVE / 1024.0 / 1024.0 / 1024.0);
             return;
         }
-        LLAMA_LOG_INFO("%s: host mirror budget = %.2f GiB (auto: MemTotal %.2f GiB, MemAvailable %.2f GiB, cap %.2f GiB)\n",
+        LLAMA_LOG_INFO("%s: host mirror budget = %.2f GiB (auto: MemTotal %.2f GiB, MemAvailable %.2f GiB, PLE reserve %.2f GiB, OS reserve %.2f GiB, expert bytes %.2f GiB, cap %.2f GiB)\n",
                 __func__, ram_budget / 1024.0 / 1024.0 / 1024.0,
                 ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0,
-                ram_cap / 1024.0 / 1024.0 / 1024.0);
+                ple_rsv / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_OS_RESERVE / 1024.0 / 1024.0 / 1024.0,
+                expert_total / 1024.0 / 1024.0 / 1024.0, ram_cap / 1024.0 / 1024.0 / 1024.0);
+    } else if (ram_free == 0) {
+        // MemAvailable is unknown on this host: keep the explicit request, as the old policy did
+        ram_budget = ram_budget_asked;
+        LLAMA_LOG_WARN("%s: MemAvailable is unknown, host mirror budget requested %.2f GiB granted as-is\n",
+                __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0);
     } else {
-        ram_budget = llama_moe_stream_explicit_budget(ram_budget, ram_total);
+        ram_budget = std::min(ram_budget_asked, ram_cap);
         if (ram_budget_asked > ram_budget) {
-            LLAMA_LOG_WARN("%s: host mirror budget %.2f GiB clamped to %.2f GiB (MemTotal %.2f GiB minus %.2f GiB reserve)\n",
+            LLAMA_LOG_WARN("%s: host mirror budget requested %.2f GiB, granted %.2f GiB, cap %.2f GiB (MemAvailable %.2f GiB minus PLE reserve %.2f GiB minus OS reserve %.2f GiB, capped by %.2f GiB of expert bytes)\n",
                     __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
-                    ram_total / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_TOTAL_RESERVE / 1024.0 / 1024.0 / 1024.0);
+                    ram_cap / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0,
+                    ple_rsv / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_OS_RESERVE / 1024.0 / 1024.0 / 1024.0,
+                    expert_total / 1024.0 / 1024.0 / 1024.0);
         }
-        if (ram_free > 0 && ram_budget_asked > ram_free) {
-            LLAMA_LOG_WARN("%s: host mirror budget asked %.2f GiB exceeds MemAvailable %.2f GiB; the KV cache and the GPU copies are not allocated yet\n",
-                    __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0);
-        }
-        LLAMA_LOG_INFO("%s: host mirror budget asked %.2f GiB, granted %.2f GiB, cap %.2f GiB\n",
+        LLAMA_LOG_INFO("%s: host mirror budget requested %.2f GiB, granted %.2f GiB, cap %.2f GiB (MemTotal %.2f GiB, MemAvailable %.2f GiB, PLE reserve %.2f GiB, OS reserve %.2f GiB, expert bytes %.2f GiB)\n",
                 __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
-                ram_cap / 1024.0 / 1024.0 / 1024.0);
+                ram_cap / 1024.0 / 1024.0 / 1024.0, ram_total / 1024.0 / 1024.0 / 1024.0,
+                ram_free / 1024.0 / 1024.0 / 1024.0, ple_rsv / 1024.0 / 1024.0 / 1024.0,
+                MOE_STREAM_RAM_OS_RESERVE / 1024.0 / 1024.0 / 1024.0, expert_total / 1024.0 / 1024.0 / 1024.0);
     }
     if (ram_budget == 0) {
         return;
@@ -544,41 +595,6 @@ void llama_moe_stream::fill_host_mirror() {
         uint8_t * dst;
     };
     std::vector<job> jobs;
-
-    auto expert_bytes = [](const llama_moe_stream_layer & sl) {
-        size_t nb = 0;
-        for (const auto & wt : sl.weights) {
-            nb += wt.nb_expert;
-        }
-        return nb;
-    };
-
-    uint32_t n_mirror_layers = 0;
-    uint32_t n_device        = 0;
-    uint32_t n_host          = 0;
-
-    for (const auto & sl_ptr : layers) {
-        if (sl_ptr == nullptr) {
-            continue;
-        }
-        const auto & sl = *sl_ptr;
-
-        if (ggml_backend_buffer_is_host(sl.weights[0].cache->buffer)) {
-            n_host++;
-            continue; // the cache already lives in RAM, a mirror would duplicate it
-        }
-        n_device++;
-        if (expert_bytes(sl) > 0) {
-            n_mirror_layers++;
-        }
-    }
-
-    if (n_mirror_layers == 0) {
-        if (n_host > 0 && n_device == 0) {
-            LLAMA_LOG_WARN("%s: expert cache is in host memory, host mirror is redundant -- disabled\n", __func__);
-        }
-        return;
-    }
 
     const uint64_t budget_per_layer = ram_budget / n_mirror_layers;
 
@@ -883,41 +899,9 @@ void llama_moe_stream::setup_host_cache() {
     const uint64_t ram_budget_asked = ram_budget;
     const uint64_t ram_total = llama_moe_stream_phys_total();
     const uint64_t ram_free  = llama_moe_stream_phys_avail();
-    // safety cap on MemTotal, never a budget by itself; 0 when MemTotal is unknown
-    const uint64_t ram_cap   = ram_total > MOE_STREAM_RAM_TOTAL_RESERVE ? ram_total - MOE_STREAM_RAM_TOTAL_RESERVE : 0;
-
-    if (ram_auto) {
-        ram_budget = llama_moe_stream_auto_budget(ram_total, ram_free);
-        if (ram_budget == 0) {
-            throw std::runtime_error(format(
-                    "MoE expert streaming: cannot size the auto host cache budget (MemTotal %.2f GiB, MemAvailable %.2f GiB)",
-                    ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0));
-        }
-        LLAMA_LOG_INFO("%s: host cache budget = %.2f GiB (auto: MemTotal %.2f GiB, MemAvailable %.2f GiB, cap %.2f GiB)\n",
-                __func__, ram_budget / 1024.0 / 1024.0 / 1024.0,
-                ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0,
-                ram_cap / 1024.0 / 1024.0 / 1024.0);
-    } else {
-        ram_budget = llama_moe_stream_explicit_budget(ram_budget, ram_total);
-        if (ram_budget_asked > ram_budget) {
-            LLAMA_LOG_WARN("%s: host cache budget %.2f GiB clamped to %.2f GiB (MemTotal %.2f GiB minus %.2f GiB reserve)\n",
-                    __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
-                    ram_total / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_TOTAL_RESERVE / 1024.0 / 1024.0 / 1024.0);
-        }
-        if (ram_free > 0 && ram_budget_asked > ram_free) {
-            LLAMA_LOG_WARN("%s: host cache budget asked %.2f GiB exceeds MemAvailable %.2f GiB; the KV cache and the GPU copies are not allocated yet\n",
-                    __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0);
-        }
-        LLAMA_LOG_INFO("%s: host cache budget asked %.2f GiB, granted %.2f GiB, cap %.2f GiB\n",
-                __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
-                ram_cap / 1024.0 / 1024.0 / 1024.0);
-    }
-    if (ram_budget == 0) {
-        throw std::runtime_error("MoE expert streaming: host cache budget is empty");
-    }
 
     auto expert_bytes = [](const llama_moe_stream_layer & sl) {
-        size_t nb = 0;
+        uint64_t nb = 0;
         for (const auto & wt : sl.weights) {
             nb += wt.nb_expert;
         }
@@ -927,6 +911,7 @@ void llama_moe_stream::setup_host_cache() {
     uint32_t n_mirror_layers = 0;
     uint32_t n_device        = 0;
     uint32_t n_host          = 0;
+    uint64_t expert_total    = 0;
 
     for (const auto & sl_ptr : layers) {
         if (sl_ptr == nullptr) {
@@ -938,8 +923,10 @@ void llama_moe_stream::setup_host_cache() {
             continue;
         }
         n_device++;
-        if (expert_bytes(sl) > 0) {
+        const uint64_t nb = expert_bytes(sl);
+        if (nb > 0) {
             n_mirror_layers++;
+            expert_total += nb * sl.n_expert;
         }
     }
 
@@ -953,6 +940,45 @@ void llama_moe_stream::setup_host_cache() {
     if (n_mirror_layers == 0) {
         LLAMA_LOG_WARN("%s: no layer can hold a host slot, host cache disabled\n", __func__);
         return;
+    }
+
+    const uint64_t ple_rsv = llama_moe_stream_ple_reserve(ram_total, ple_bytes);
+    const uint64_t ram_cap = llama_moe_stream_ram_budget(ram_total, ram_free, ple_bytes, expert_total);
+
+    if (ram_auto) {
+        ram_budget = ram_cap;
+        if (ram_budget == 0) {
+            throw std::runtime_error(format(
+                    "MoE expert streaming: cannot size the auto host cache budget (MemTotal %.2f GiB, MemAvailable %.2f GiB, PLE reserve %.2f GiB, OS reserve %.2f GiB)",
+                    ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0,
+                    ple_rsv / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_OS_RESERVE / 1024.0 / 1024.0 / 1024.0));
+        }
+        LLAMA_LOG_INFO("%s: host cache budget = %.2f GiB (auto: MemTotal %.2f GiB, MemAvailable %.2f GiB, PLE reserve %.2f GiB, OS reserve %.2f GiB, expert bytes %.2f GiB, cap %.2f GiB)\n",
+                __func__, ram_budget / 1024.0 / 1024.0 / 1024.0,
+                ram_total / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0,
+                ple_rsv / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_OS_RESERVE / 1024.0 / 1024.0 / 1024.0,
+                expert_total / 1024.0 / 1024.0 / 1024.0, ram_cap / 1024.0 / 1024.0 / 1024.0);
+    } else if (ram_free == 0) {
+        ram_budget = ram_budget_asked;
+        LLAMA_LOG_WARN("%s: MemAvailable is unknown, host cache budget requested %.2f GiB granted as-is\n",
+                __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0);
+    } else {
+        ram_budget = std::min(ram_budget_asked, ram_cap);
+        if (ram_budget_asked > ram_budget) {
+            LLAMA_LOG_WARN("%s: host cache budget requested %.2f GiB, granted %.2f GiB, cap %.2f GiB (MemAvailable %.2f GiB minus PLE reserve %.2f GiB minus OS reserve %.2f GiB, capped by %.2f GiB of expert bytes)\n",
+                    __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
+                    ram_cap / 1024.0 / 1024.0 / 1024.0, ram_free / 1024.0 / 1024.0 / 1024.0,
+                    ple_rsv / 1024.0 / 1024.0 / 1024.0, MOE_STREAM_RAM_OS_RESERVE / 1024.0 / 1024.0 / 1024.0,
+                    expert_total / 1024.0 / 1024.0 / 1024.0);
+        }
+        LLAMA_LOG_INFO("%s: host cache budget requested %.2f GiB, granted %.2f GiB, cap %.2f GiB (MemTotal %.2f GiB, MemAvailable %.2f GiB, PLE reserve %.2f GiB, OS reserve %.2f GiB, expert bytes %.2f GiB)\n",
+                __func__, ram_budget_asked / 1024.0 / 1024.0 / 1024.0, ram_budget / 1024.0 / 1024.0 / 1024.0,
+                ram_cap / 1024.0 / 1024.0 / 1024.0, ram_total / 1024.0 / 1024.0 / 1024.0,
+                ram_free / 1024.0 / 1024.0 / 1024.0, ple_rsv / 1024.0 / 1024.0 / 1024.0,
+                MOE_STREAM_RAM_OS_RESERVE / 1024.0 / 1024.0 / 1024.0, expert_total / 1024.0 / 1024.0 / 1024.0);
+    }
+    if (ram_budget == 0) {
+        throw std::runtime_error("MoE expert streaming: host cache budget is empty");
     }
 
     // hot mode does not allocate the static mirror (an expert lives in one tier only), so the

@@ -37,12 +37,11 @@
 struct llama_moe_stream;
 struct llama_moe_stream_layer;
 
-// auto host RAM budget: total physical RAM and available RAM read after the KV cache and the
-// compute buffers were allocated; 0 available disables the auto tier, 0 total means unknown total
-uint64_t llama_moe_stream_auto_budget(uint64_t total, uint64_t avail_post);
+// PLE reserve: max(5% of MemTotal, a quarter of the PLE table), bounded by [1 GiB, min(MemTotal/4, 32 GiB)]; 0 when the model has no such table
+uint64_t llama_moe_stream_ple_reserve(uint64_t total, uint64_t ple_bytes);
 
-// budget granted to an explicit request: min(asked, MemTotal - 10 GiB), no cap when 0 total
-uint64_t llama_moe_stream_explicit_budget(uint64_t asked, uint64_t total);
+// host RAM tier budget: clamp(MemAvailable - PLE reserve - 2 GiB OS reserve, 0, expert bytes); 0 available disables the auto tier
+uint64_t llama_moe_stream_ram_budget(uint64_t total, uint64_t avail, uint64_t ple_bytes, uint64_t expert_bytes);
 
 // experts of one layer a per-layer budget share can hold; 0 means the layer is skipped
 uint32_t llama_moe_stream_layer_share(uint64_t budget_per_layer, uint64_t nb_layer_expert, uint32_t n_expert);
@@ -228,6 +227,7 @@ struct llama_moe_stream {
     bool use_direct_io = false; // unbuffered streaming reads (--moe-stream-direct), no page cache
 
     uint64_t ram_budget  = 0; // host RAM tier budget in bytes
+    uint64_t ple_bytes   = 0; // size of the lazily read per-layer token embedding table, 0 when absent
     bool     ram_auto    = false; // derive ram_budget from physical RAM at the first context
     bool     ram_auto_done = false; // the auto budget was computed and the tier allocated once
     bool     ram_hot     = false; // --moe-stream-ram-policy hot: dynamic host cache, not a static mirror
